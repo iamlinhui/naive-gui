@@ -12,7 +12,7 @@
 # macOS 产物为**未签名**构建(无 Apple 开发者证书):首次打开需右键 → 打开,
 # 或 xattr -cr /Applications/NaiveGUI.app 后打开。
 #
-# naive 内核按 NAIVE_VERSION 钉住,从 GitHub Releases 下载
+# naive 内核默认从 klzgrad/naiveproxy 最新 Release 动态匹配下载(也可手动指定 naive_version)
 # (src-tauri/resources/bin/naive.exe 已 gitignore,不入库)。
 # 提交前注意:src-tauri/Cargo.lock 与 src-tauri/resources/bin/portable 需入库。
 
@@ -22,15 +22,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.1.0)'
+        description: 'Release version (e.g. 0.2.0)'
         required: true
+      naive_version:
+        description: 'NaiveProxy tag (leave empty for latest)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
-
-env:
-  # 钉住的 naiveproxy 内核版本(资产名形如 naiveproxy-<VER>-win-x64.zip)
-  NAIVE_VERSION: v150.0.7871.63-1
 
 jobs:
   # ============== Windows 构建(NSIS 安装包 + 便携 zip) ==============
@@ -58,17 +58,36 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # naive 内核:文件已 gitignore,这里按钉住版本下载到 bundle.resources 源目录
+      # naive 内核:文件已 gitignore,通过 GitHub API 动态获取最新(或指定)Release 并匹配 -win-x64.zip
       - name: Download naive.exe
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NAIVE_VERSION: ${{ github.event.inputs.naive_version }}
         run: |
           $ErrorActionPreference = "Stop"
           $binDir = "src-tauri\resources\bin"
           New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $apiUrl = if ([string]::IsNullOrWhiteSpace($env:NAIVE_VERSION)) {
+            "https://api.github.com/repos/klzgrad/naiveproxy/releases/latest"
+          } else {
+            "https://api.github.com/repos/klzgrad/naiveproxy/releases/tags/$($env:NAIVE_VERSION.Trim())"
+          }
+          $headers = @{
+            "User-Agent" = "naive-gui-release-ci"
+            "Accept" = "application/vnd.github+json"
+          }
+          if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $($env:GH_TOKEN)" }
+          Write-Host "查询 naive Release: $apiUrl"
+          $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -match '-win-x64\.zip$' } | Select-Object -First 1
+          if (-not $asset) {
+            $names = ($release.assets | ForEach-Object { $_.name }) -join ", "
+            throw "Release $($release.tag_name) 中未找到匹配 -win-x64.zip 的资产(可用: $names)"
+          }
           $zip = "$env:RUNNER_TEMP\naiveproxy-win.zip"
-          $url = "https://github.com/klzgrad/naiveproxy/releases/download/$env:NAIVE_VERSION/naiveproxy-$env:NAIVE_VERSION-win-x64.zip"
-          Write-Host "下载 naive 内核:$url"
-          Invoke-WebRequest -Uri $url -OutFile $zip
+          Write-Host "下载 naive 内核 ($($release.tag_name)): $($asset.browser_download_url)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\naiveproxy" -Force
           $exe = Get-ChildItem "$env:RUNNER_TEMP\naiveproxy" -Recurse -Filter naive.exe | Select-Object -First 1
           if (-not $exe) { throw "解压后未找到 naive.exe" }
@@ -138,10 +157,10 @@ jobs:
         include:
           - arch: x64
             target: x86_64-apple-darwin
-            naive_asset: mac-x64-x64
+            naive_asset_re: 'mac-x64(-x64)?\.tar\.xz$'
           - arch: arm64
             target: aarch64-apple-darwin
-            naive_asset: mac-arm64-arm64
+            naive_asset_re: 'mac-arm64(-arm64)?\.tar\.xz$'
     steps:
       - uses: actions/checkout@v4
 
@@ -165,15 +184,44 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # mac 内核:按架构下载 tar.xz,统一命名为 naive.exe(资源映射的单一文件名),
+      # mac 内核:按架构动态查询最新(或指定)Release 并匹配 .tar.xz,统一命名为 naive.exe(资源映射的单一文件名),
       # 补执行位(资源拷贝进 .app 时可能丢失,后端 PermissionDenied 也会兜底重试)
       - name: Download naive kernel (${{ matrix.arch }})
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NAIVE_VERSION: ${{ github.event.inputs.naive_version }}
+          ASSET_RE: ${{ matrix.naive_asset_re }}
         run: |
           set -euo pipefail
           mkdir -p src-tauri/resources/bin /tmp/naiveproxydl
-          curl -fL -o /tmp/naive.tar.xz \
-            "https://github.com/klzgrad/naiveproxy/releases/download/${NAIVE_VERSION}/naiveproxy-${NAIVE_VERSION}-${{ matrix.naive_asset }}.tar.xz"
+          if [ -n "${NAIVE_VERSION}" ]; then
+            API_URL="https://api.github.com/repos/klzgrad/naiveproxy/releases/tags/${NAIVE_VERSION}"
+          else
+            API_URL="https://api.github.com/repos/klzgrad/naiveproxy/releases/latest"
+          fi
+          echo "查询 naive Release: ${API_URL}"
+          curl -fsSL \
+            -H "User-Agent: naive-gui-release-ci" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "${API_URL}" -o /tmp/naive-release.json
+          DL_URL=$(python3 - <<'PY'
+          import json, os, re, sys
+          data = json.load(open("/tmp/naive-release.json", "r", encoding="utf-8"))
+          pat = re.compile(os.environ["ASSET_RE"])
+          assets = data.get("assets", [])
+          for a in assets:
+              if pat.search(a.get("name", "")):
+                  print(a["browser_download_url"])
+                  sys.exit(0)
+          names = ", ".join(a.get("name", "") for a in assets)
+          sys.stderr.write(f"Release {data.get('tag_name')} 中未找到匹配 {pat.pattern} 的资产(可用: {names})\n")
+          sys.exit(1)
+          PY
+          )
+          echo "下载 naive 内核: ${DL_URL}"
+          curl -fL -o /tmp/naive.tar.xz "${DL_URL}"
           tar -xJf /tmp/naive.tar.xz -C /tmp/naiveproxydl
           NAIVE_BIN=$(find /tmp/naiveproxydl -type f -name naive | head -1)
           [ -n "$NAIVE_BIN" ] || { echo "解压后未找到 naive"; exit 1; }
