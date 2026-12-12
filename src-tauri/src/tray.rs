@@ -23,6 +23,7 @@ use tauri::{
 use crate::{process, sysproxy};
 
 const TRAY_ID: &str = "main-tray";
+const MACOS_TRAY_ICON: tauri::image::Image<'_> = tauri::include_image!("icons/tray-macos.png");
 
 /// 统一退出:停进程 + 还原系统代理 + 退出应用。
 /// 托盘「退出」与「关闭且不最小化到托盘」都走这里,保证系统代理无残留(§10.4)。
@@ -65,7 +66,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(tooltip(false))
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id().0.as_str() {
             "show" => show_main_window(app),
             "disconnect" => {
@@ -74,6 +75,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
                     if let Some(m) = h.try_state::<Arc<process::Manager>>() {
                         let _ = m.stop().await;
                     }
+                    // 托盘断开必须同步还原系统代理,防止浏览器继续指向已关闭端口导致断网
+                    let _ = sysproxy::disable(&h).await;
                 });
             }
             "quit" => {
@@ -94,7 +97,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon() {
+    if cfg!(target_os = "macos") {
+        builder = builder
+            .icon(MACOS_TRAY_ICON.clone())
+            .icon_as_template(true);
+    } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
 

@@ -1,7 +1,17 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { useSettingsStore } from "../stores/settings";
+import AppLogo from "./AppLogo.vue";
 
+defineEmits<{ settings: [] }>();
 const settingsStore = useSettingsStore();
+
+const themeTitle = computed(() => {
+  const t = settingsStore.settings.theme;
+  if (t === "dark") return "当前主题: 暗色（点击切换）";
+  if (t === "light") return "当前主题: 亮色（点击切换）";
+  return `当前主题: 跟随系统（${settingsStore.effectiveTheme === "dark" ? "暗色" : "亮色"}，点击切换）`;
+});
 
 async function minimize() {
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -12,9 +22,6 @@ async function toggleMax() {
   await getCurrentWindow().toggleMaximize();
 }
 async function closeApp() {
-  // 关闭按钮不在此断开连接:交给后端 CloseRequested 按 minimize_to_tray 决策——
-  // 「隐藏到托盘」需保持 naive 进程与系统代理后台续跑,故不能提前 disconnect。
-  // 真正退出(未勾选托盘)时,后端 quit_app 会统一停进程 + 还原系统代理。
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   await getCurrentWindow().close();
 }
@@ -22,13 +29,30 @@ async function closeApp() {
 
 <template>
   <header class="titlebar" data-tauri-drag-region>
-    <span class="logo">N</span>
+    <AppLogo :size="20" />
     <span class="name" data-tauri-drag-region>NaïveProxy 客户端</span>
-    <span class="badge" v-if="settingsStore.naiveVersion" data-tauri-drag-region
-      title="建议保持最新版本以匹配 Chrome 指纹">
-      naive v{{ settingsStore.naiveVersion }}
-    </span>
+    <button
+      v-if="!settingsStore.naiveBinary"
+      class="badge warn"
+      title="未检测到 naive 内核，点击前往设置"
+      @click="$emit('settings')"
+    >
+      未检测到内核
+    </button>
     <span class="spacer" data-tauri-drag-region></span>
+    <button class="icon-btn" :title="themeTitle" @click="settingsStore.cycleTheme()">
+      <svg v-if="settingsStore.settings.theme === 'dark'" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+      </svg>
+      <svg v-else-if="settingsStore.settings.theme === 'light'" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="12" cy="12" r="4" />
+        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+      </svg>
+      <svg v-else width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor" stroke="none" />
+      </svg>
+    </button>
     <button class="icon-btn" title="设置" @click="$emit('settings')">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <circle cx="12" cy="12" r="3" />
@@ -52,18 +76,17 @@ async function closeApp() {
 </template>
 
 <style scoped>
-.titlebar { height: 40px; display: flex; align-items: center; gap: 10px; padding: 0 6px 0 14px;
+.titlebar { height: 40px; display: flex; align-items: center; gap: 9px; padding: 0 6px 0 14px;
   border-bottom: 1px solid var(--border); flex-shrink: 0; -webkit-user-select: none; }
-.logo { width: 18px; height: 18px; border-radius: 5px;
-  background: linear-gradient(135deg,#2080f0,#18a058);
-  display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 10px; font-weight: 700; }
-.name { font-weight: 600; font-size: 12.5px; }
-.badge { font-size: 11px; color: var(--text-dim); background: var(--panel2);
-  border: 1px solid var(--border); padding: 2px 8px; border-radius: 10px; }
+.name { font-weight: 600; font-size: 12.5px; letter-spacing: .1px; }
+.badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11px;
+  padding: 2px 9px; border-radius: 10px; cursor: pointer; transition: border-color .15s, color .15s; }
+.badge.warn { color: var(--yellow); background: var(--yellow-bg); border: 1px solid var(--yellow-border); }
+.badge.warn:hover { filter: brightness(1.1); }
 .spacer { flex: 1; }
 .icon-btn { width: 30px; height: 30px; border-radius: 6px; border: none; background: transparent;
-  color: var(--text-dim); cursor: pointer; margin-right: 4px;
-  display: inline-flex; align-items: center; justify-content: center; }
+  color: var(--text-dim); cursor: pointer; margin-right: 2px;
+  display: inline-flex; align-items: center; justify-content: center; transition: background .15s, color .15s; }
 .icon-btn:hover { background: var(--panel2); color: var(--text); }
 .wbtn { width: 44px; height: 40px; border: none; background: transparent; color: var(--text-dim);
   cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }

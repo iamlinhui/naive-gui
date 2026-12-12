@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { onMounted, ref, computed, watch } from "vue";
 import {
-  NConfigProvider, NMessageProvider, darkTheme, zhCN, dateZhCN,
+  NConfigProvider, NMessageProvider, NButton, darkTheme, zhCN, dateZhCN,
   type GlobalThemeOverrides,
 } from "naive-ui";
 import { useProfilesStore } from "./stores/profiles";
 import { useRuntimeStore } from "./stores/runtime";
 import { useSettingsStore } from "./stores/settings";
+import AppLogo from "./components/AppLogo.vue";
 import TitleBar from "./components/TitleBar.vue";
 import ProfileSidebar from "./components/ProfileSidebar.vue";
 import DetailPane from "./components/DetailPane.vue";
@@ -33,7 +34,6 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
   const dark = settingsStore.effectiveTheme === "dark";
   const common = dark
     ? {
-        // 暗色:对齐 #18a058 品牌绿 + 自有表面色板
         primaryColor: "#18a058",
         primaryColorHover: "#36ad6a",
         primaryColorPressed: "#0c7a43",
@@ -56,7 +56,6 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
         iconColor: "#989ba3",
       }
     : {
-        // 亮色
         primaryColor: "#18a058",
         primaryColorHover: "#36ad6a",
         primaryColorPressed: "#0c7a43",
@@ -89,8 +88,6 @@ const rootClass = computed(() => ({
 /**
  * 屏蔽 WebView 默认右键菜单。
  * 例外:input / textarea / contenteditable 内保留原生菜单,否则用户无法复制粘贴。
- * 侧栏 Profile 行有自己的 contextmenu handler(openCtx)并已 .prevent,
- * 事件冒泡到这里再 prevent 一次无害,两者不冲突。
  */
 function onGlobalContextMenu(e: MouseEvent) {
   const t = e.target as HTMLElement | null;
@@ -114,6 +111,23 @@ onMounted(async () => {
   await settingsStore.init();
   await profilesStore.load();
   await runtimeStore.init();
+
+  const autoId = settingsStore.settings.autoConnectProfileId;
+  if (autoId && runtimeStore.phase === "idle") {
+    const target = profilesStore.profiles.find((p) => p.id === autoId);
+    if (target) {
+      profilesStore.select(target.id);
+      const r = await runtimeStore.connect(target, {
+        sysProxyBypass: settingsStore.settings.sysProxyBypass,
+        autoSysProxy: settingsStore.settings.setSystemProxyOnConnect,
+        onSysProxy: () => settingsStore.refreshSysproxy(),
+      });
+      if (r.ok) {
+        await runtimeStore.runTest(target.listen);
+        await settingsStore.refreshSysproxy();
+      }
+    }
+  }
 });
 </script>
 
@@ -133,10 +147,13 @@ onMounted(async () => {
           <ProfileSidebar @import="showImport = true" />
           <DetailPane v-if="profilesStore.current" />
           <div v-else class="empty">
-            <div class="empty-art">🛡</div>
-            <p>还没有服务器配置</p>
-            <n-button type="primary" @click="profilesStore.create()">＋ 新建配置</n-button>
-            <n-button quaternary @click="showImport = true">⤓ 导入分享链接</n-button>
+            <AppLogo :size="60" glow />
+            <p class="empty-title">还没有服务器配置</p>
+            <p class="empty-sub">新建配置或导入 naive+ 分享链接即可快速开始</p>
+            <div class="empty-actions">
+              <n-button type="primary" @click="profilesStore.create()">＋ 新建配置</n-button>
+              <n-button secondary @click="showImport = true">⤓ 导入分享链接</n-button>
+            </div>
           </div>
         </div>
 
@@ -168,7 +185,6 @@ body.light-root {
   --sidebar-active: rgba(32,128,240,.12);
   --log-bg: #f4f5f7;
 }
-/* 暗色默认补充变量 */
 :root { --log-bg: #0c0c10; }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body, #app { height: 100%; }
@@ -176,28 +192,21 @@ body {
   background: var(--bg); color: var(--text);
   font-family: "Inter","SF Pro Text","HarmonyOS Sans SC","Microsoft YaHei",system-ui,sans-serif;
   font-size: 13px; overflow: hidden; user-select: none;
-}/* 亮色时 body 底色跟随,避免弹窗/遮罩缝隙露暗底;变量也挂 body 供 teleport 弹窗继承 */
+}
 body.light-root { background: #f7f8fa; color: #1f2329; }
 .provider-root { height: 100%; }
 .app { height: 100vh; display: flex; flex-direction: column; background: var(--panel); }
 .body { flex: 1; display: flex; min-height: 0; }
-.empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; }
-.empty-art { font-size: 42px; opacity: .5; }
-.empty p { color: var(--text-dim); }
-/* 弹性占位:必须全局 —— mockup.html 里它是页面级规则,而 TitleBar.vue 的是 scoped,
-   只对 TitleBar 生效。StatusBar 也用 class="spacer" 把主按钮推到最右,
-   没有这条全局规则 flex:1 不生效,按钮就会紧贴状态文字而不是贴右边。 */
+.empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; }
+.empty-title { font-size: 15px; font-weight: 600; color: var(--text); margin-top: 6px; }
+.empty-sub { font-size: 12.5px; color: var(--text-dim); margin-bottom: 6px; }
+.empty-actions { display: flex; gap: 10px; }
 .spacer { flex: 1; }
 .field-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
 .field-row:last-child { margin-bottom: 0; }
-/* 必须用 `.field-row > label`(直接子元素):naive-ui 的 n-radio-button 根元素本身就是 <label>
-   (RadioButton.mjs:16),后代选择器会把 width:52px / text-align:right / flex-shrink:0 强加到
-   分段按钮上,按钮被压成等宽 52px、内容区仅剩 ~24px,"跟随系统"这类四字标签需 64px,
-   配合 overflow:visible 便向右突出到按钮边框外。手写 label 是 .field-row 直接子元素,
-   naive 的按钮嵌在 .n-radio-group 内,故 > 可精准区分。当前 app 全部 9 个 label 均为直接子元素。 */
+/* 必须用 `.field-row > label`(直接子元素),避免命中 n-radio-button 内部的 <label> */
 .field-row > label { width: 52px; color: var(--text-dim); text-align: right; flex-shrink: 0;
   font-size: 12.5px; line-height: 1.35; }
-/* 宽标签变体:高级/诊断页字段名较长(extra-headers 等),label 宽度放宽到 130px */
 .field-row.wide > label { width: 130px; }
 .card { background: var(--panel2); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 16px 18px; margin-bottom: 16px; }
@@ -212,13 +221,6 @@ body.light-root { background: #f7f8fa; color: #1f2329; }
 .warnbar.y { background: var(--yellow-bg); border: 1px solid var(--yellow-border); color: var(--yellow); }
 .warnbar.r { background: rgba(208,48,80,.08); border: 1px solid rgba(208,48,80,.4); color: var(--red); }
 .warnbar i { font-style: normal; flex-shrink: 0; }
-
-/* ── 按钮/分段控件 ──
-   原先这里有手写的 .btn-sm / .btn-icon / .seg / .tpl-btns 四组原语,
-   现已全部改用 naive 组件:n-button(size tiny/small、circle、dashed、:type)、
-   n-radio-group + n-radio-button(协议分段)、n-button-group(监听模板)。
-   与 mockup.html 原型保持一致,不再维护平行的手写 CSS。
-   注意:.tpl-btns 移到了 ListenEditor.vue 的 scoped 样式里(唯一使用者)。 */
 
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }

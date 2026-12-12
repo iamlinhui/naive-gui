@@ -4,6 +4,7 @@ import { NButton, NEmpty, NModal, NCard, NSpace, NDropdown, NInput, useMessage, 
 import { useProfilesStore } from "../stores/profiles";
 import { useRuntimeStore } from "../stores/runtime";
 import { useSettingsStore } from "../stores/settings";
+import { hasErrors, validateProfile } from "../lib/validate";
 
 const emit = defineEmits<{ import: [] }>();
 const profilesStore = useProfilesStore();
@@ -11,26 +12,43 @@ const runtimeStore = useRuntimeStore();
 const settingsStore = useSettingsStore();
 const message = useMessage();
 
-const dotClass = computed(() => {
-  if (!runtimeStore.isRunning && runtimeStore.phase !== "starting") return "";
-  return runtimeStore.phase === "running" ? "green" : runtimeStore.phase === "starting" ? "yellow" : "red";
-});
+function profileDotClass(id: string) {
+  if (runtimeStore.activeProfileId === id) {
+    if (runtimeStore.phase === "running") return "green";
+    if (runtimeStore.phase === "starting" || runtimeStore.phase === "stopping") return "yellow";
+  }
+  if (runtimeStore.phase === "failed" && runtimeStore.lastFailedProfileId === id) {
+    return "red";
+  }
+  return "";
+}
 
-/* ── 延迟徽章:显示在服务器配置列表的条目内(运行中的档案条目右侧)──
-   连通性测试只对正在运行的档案可跑(naive 只在其监听端口上跑),所以 lastReport
-   对应 activeProfileId,徽章就挂在它的条目上。靠 .show(visibility)控制显隐,
-   不增删 DOM 避免布局跳动;断开时 lastReport 已在 runtimeStore 置空(applyState),
-   徽章随之消失,不留陈旧值。 */
 const latency = computed(() => {
   const r = runtimeStore.lastReport;
   if (r?.l2?.result === "ok") return r.l2.latencyMs;
   return null;
 });
-/** 某档案条目是否显示徽章:运行中的那个 + 有测试耗时 */
-function showLatency(id: string) {
-  return latency.value !== null && runtimeStore.activeProfileId === id;
+
+const l2FailDetail = computed(() => {
+  const l2 = runtimeStore.lastReport?.l2;
+  if (!l2 || l2.result === "ok") return "";
+  if (l2.result === "local-tcp-fail") return "本地监听端口不可达，点击重试测速";
+  if (l2.result === "proxy-handshake-fail") return "代理握手或认证失败，点击重试测速";
+  if (l2.result === "timeout") return "隧道探测超时，点击重试测速";
+  return `${l2.detail}（点击重试测速）`;
+});
+
+function isTestingProfile(id: string) {
+  return runtimeStore.testing && runtimeStore.activeProfileId === id;
 }
-/** 配色阈值与 mockup.html 的 latCls 同源:<200 good / <400 mid / 其余 bad */
+function showLatency(id: string) {
+  return !runtimeStore.testing && latency.value !== null && runtimeStore.activeProfileId === id;
+}
+function showTestFail(id: string) {
+  const l2 = runtimeStore.lastReport?.l2;
+  return !runtimeStore.testing && !!l2 && l2.result !== "ok" && runtimeStore.activeProfileId === id && runtimeStore.isRunning;
+}
+
 const latCls = computed(() => {
   const v = latency.value;
   if (v === null) return "";
@@ -41,14 +59,28 @@ const latCls = computed(() => {
 async function switchTo(id: string) {
   if (runtimeStore.isBusy) return;
   if (id === profilesStore.currentId) return;
+  const wasActive = runtimeStore.phase === "running" || runtimeStore.phase === "starting";
   profilesStore.select(id);
-  if (runtimeStore.phase === "running" || runtimeStore.phase === "starting") {
+  if (wasActive) {
     const next = profilesStore.current;
     if (next) {
-      await runtimeStore.switchTo(next, {
+      if (!hasErrors(validateProfile(next)) && profilesStore.isUnsaved(next.id)) {
+        await profilesStore.save({ ...next });
+      }
+      const r = await runtimeStore.switchTo(next, {
         sysProxyBypass: settingsStore.settings.sysProxyBypass,
         autoSysProxy: settingsStore.settings.setSystemProxyOnConnect,
+        onSysProxy: () => settingsStore.refreshSysproxy(),
       });
+      if (r.ok) {
+        await runtimeStore.runTest(next.listen);
+        await settingsStore.refreshSysproxy();
+      } else {
+        const msg = r.issues.some((i) => i.severity === "error")
+          ? "目标配置校验失败，已断开原连接"
+          : (runtimeStore.stopReason || "切换连接失败，详见诊断日志");
+        message.error(msg);
+      }
     }
   }
 }
@@ -64,17 +96,15 @@ async function doDelete() {
   if (!id) return;
   const name = confirmDelName.value;
   confirmDelId.value = null;
-  if (runtimeStore.activeProfileId === id && runtimeStore.isRunning) {
+  if (runtimeStore.activeProfileId === id && (runtimeStore.isRunning || runtimeStore.phase === "starting")) {
     await runtimeStore.disconnect(true);
+    await settingsStore.refreshSysproxy();
   }
   await profilesStore.remove(id);
   message.success(`已删除「${name}」`);
 }
 
-/* ── HTML5 原生拖拽排序 ──
-   结构:外层 .profile-row(不可拖,承载 dragover/drop 与插入指示线) > 内层 .profile(可拖)。
-   右键菜单用 trigger="manual" + 绝对坐标的共享单例,不在每行渲染 trigger,
-   因此不会给 .profile-row 插入包裹元素、也不影响 drop 指示线的定位。 */
+/* ── HTML5 原生拖拽排序 ── */
 const dragId = ref<string | null>(null);
 const overIndex = ref<number | null>(null);
 
@@ -92,29 +122,22 @@ function onDragEnd() {
 function onDragOver(index: number) {
   overIndex.value = index;
 }
-/** 离开该行时清掉指示线(用函数而非模板内联赋值,避免依赖编译器对 ref 的处理) */
 function onDragLeave(index: number) {
   if (overIndex.value === index) overIndex.value = null;
 }
 
-/* ── 右键菜单(UI_SPEC §8:重命名入口)──
-   ✕ 快捷删除按钮已移除:删除统一走右键菜单 + 二次确认,避免误点毁数据。
-   naive 的 onClick 绑在 .n-dropdown-option-body(子元素)上,用 @select 事件拿 key 即可,
-   不需要自己找 DOM。注意 key 类型是 string | number(DropdownOption 的定义),不能窄化成 string。 */
+/* ── 右键菜单 ── */
 const ctxShow = ref(false);
 const ctxX = ref(0);
 const ctxY = ref(0);
 const ctxTargetId = ref<string | null>(null);
 
-/** 目标档案是否正在运行(naive 只在它的监听端口上跑,故只有运行中的档案可测) */
 const ctxTargetRunning = computed(
   () => runtimeStore.isRunning && runtimeStore.activeProfileId === ctxTargetId.value,
 );
 
-/* 「测试连通性」从状态栏挪到这里(UI_SPEC §8.1),按用户要求收进右键菜单。
-   非运行档案置灰而非隐藏:让用户知道有此功能、也知道为何不可点(提示在测试时给出)。 */
 const ctxOptions = computed<DropdownOption[]>(() => [
-  { label: "测试连通性", key: "test", disabled: !ctxTargetRunning.value },
+  { label: "测试连通性", key: "test", disabled: !ctxTargetRunning.value || runtimeStore.testing },
   { type: "divider", key: "d0" },
   { label: "重命名", key: "rename" },
   { label: "复制档案", key: "duplicate" },
@@ -138,20 +161,19 @@ function onCtxSelect(key: string | number) {
   else if (key === "delete") confirmDelId.value = id;
 }
 
-/** 端到端连通性测试:本地端口可达(L1)+ 隧道握手(L2),结果写 lastReport 供侧栏顶部延迟徽章显示 */
+/** 端到端连通性测试 */
 async function testConnectivity(id: string) {
+  if (runtimeStore.testing) return;
   const p = profilesStore.profiles.find((x) => x.id === id);
   if (!p) return;
-  if (!ctxTargetRunning.value) {
+  if (!runtimeStore.isRunning || runtimeStore.activeProfileId !== id) {
     message.warning("请先连接该配置后再测试");
     return;
   }
-  message.info("测试中…");
+  message.info("正在检测连通性…");
   const r = await runtimeStore.runTest(p.listen);
   const l2 = r?.l2;
   if (!l2) return;
-  // 用 switch 穷尽 TestResult 的 5 个分支:TS 对每个 case 精确收窄,
-  // 不会出现 "detail" in l2 恒真导致 else 分支 l2 被收窄成 never 的问题。
   switch (l2.result) {
     case "ok":
       message.success(`✓ 隧道连通 ${l2.latencyMs}ms`);
@@ -166,7 +188,7 @@ async function testConnectivity(id: string) {
       message.error("✕ 代理握手失败");
       break;
     case "tunnel-error":
-      message.error(`✕ 隧道失败:${l2.detail}`);
+      message.error(`✕ 隧道失败: ${l2.detail}`);
       break;
   }
 }
@@ -181,9 +203,7 @@ function doDuplicate(id: string) {
   message.success(`已复制为「${dup.name}」`);
 }
 
-/* ── 重命名 modal(§8:名称输入,enter 确认)──
-   校验由 store 统一负责(空名违反 zod 的 name.min(1),重名会让列表无法区分),
-   组件只把失败原因渲染成行内报错,不弹 general error。 */
+/* ── 重命名 modal ── */
 const renameId = ref<string | null>(null);
 const renameValue = ref("");
 const renameErr = ref("");
@@ -236,13 +256,25 @@ function doRename() {
           @dragend="onDragEnd"
           @click="switchTo(p.id)"
         >
-          <div class="dot" :class="p.id === profilesStore.currentId ? dotClass : ''"></div>
+          <div class="dot" :class="profileDotClass(p.id)"></div>
           <div class="meta">
-            <div class="pname">{{ p.name }}</div>
+            <div class="pname">
+              <span class="pname-txt">{{ p.name }}</span>
+              <span v-if="profilesStore.isUnsaved(p.id)" class="unsaved" title="有未保存更改">●</span>
+            </div>
             <div class="phost">{{ p.server[0]?.host || "未设置服务器" }}</div>
           </div>
-          <!-- 延迟徽章:挂在运行中的档案条目上(见 script 区 showLatency) -->
-          <span class="latency" :class="[latCls, showLatency(p.id) ? 'show' : '']">{{ latency }} ms</span>
+          <span v-if="isTestingProfile(p.id)" class="latency testing show">测速中…</span>
+          <button
+            v-else-if="showTestFail(p.id)"
+            type="button"
+            class="latency bad show retry-badge"
+            :title="l2FailDetail"
+            @click.stop="testConnectivity(p.id)"
+          >
+            重试测速
+          </button>
+          <span v-else class="latency" :class="[latCls, showLatency(p.id) ? 'show' : '']">{{ latency }} ms</span>
         </div>
       </div>
 
@@ -254,7 +286,6 @@ function doRename() {
       <n-button size="small" secondary style="flex: 1" @click="profilesStore.create()">＋ 新建</n-button>
     </div>
 
-    <!-- 共享右键菜单:manual + 绝对坐标,不给每行渲染 trigger 包裹元素 -->
     <n-dropdown
       trigger="manual"
       :show="ctxShow"
@@ -298,23 +329,24 @@ function doRename() {
 </template>
 
 <style scoped>
-.sidebar { width: 232px; border-right: 1px solid var(--border); display: flex; flex-direction: column; flex-shrink: 0;
+.sidebar { width: 236px; border-right: 1px solid var(--border); display: flex; flex-direction: column; flex-shrink: 0;
   background: var(--bg); }
 .sidebar-head { padding: 12px 14px 6px; font-size: 11px; color: var(--text-faint); letter-spacing: .5px;
   display: flex; justify-content: space-between; align-items: baseline; }
 .drag-tip { font-size: 10px; opacity: .7; }
-/* 延迟徽章:挂在列表条目内(visibility 切换而非 DOM 增删,避免布局跳动;与原型 latCls 同阈值) */
 .latency { padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600;
-  visibility: hidden; flex-shrink: 0; }
+  visibility: hidden; flex-shrink: 0; border: none; background: transparent; font-family: inherit; }
 .latency.show { visibility: visible; }
 .latency.good { color: var(--green); background: rgba(24,160,88,.12); }
 .latency.mid { color: var(--yellow); background: var(--yellow-bg); }
 .latency.bad { color: var(--red); background: rgba(208,48,80,.12); }
+.latency.testing { color: var(--text-dim); background: var(--panel2); animation: pulse 1.2s ease-in-out infinite; }
+.retry-badge { cursor: pointer; }
+.retry-badge:hover { filter: brightness(1.15); }
 .profile-list { flex: 1; overflow-y: auto; padding-bottom: 4px; }
 .profile-row { position: relative; margin: 2px 8px; }
 .profile-row.drop-before::before { content: ''; position: absolute; left: 0; right: 0; top: -3px;
   height: 2px; background: var(--blue); border-radius: 1px; z-index: 1; }
-/* padding-right 由 22px 收回为 12px:原先那 22px 是给已移除的 ✕ 快捷删除按钮让位的 */
 .profile { display: flex; align-items: center; gap: 10px; padding: 9px 12px;
   cursor: grab; border-radius: 7px; border: 1px solid transparent; user-select: none; }
 .profile:active { cursor: grabbing; }
@@ -326,9 +358,11 @@ function doRename() {
 .dot.green { background: var(--green); box-shadow: 0 0 8px var(--green-glow); }
 .dot.yellow { background: var(--yellow); animation: pulse 1.2s ease-in-out infinite; }
 .dot.red { background: var(--red); }
-@keyframes pulse { 50% { opacity: .3; } }
+@keyframes pulse { 50% { opacity: .35; } }
 .meta { flex: 1; min-width: 0; }
-.pname { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pname { display: flex; align-items: center; gap: 5px; color: var(--text); font-weight: 500; }
+.pname-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.unsaved { font-size: 8px; color: var(--yellow); flex-shrink: 0; }
 .profile.active .pname { color: var(--blue); font-weight: 600; }
 .phost { color: var(--text-dim); font-size: 11px; margin-top: 2px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, monospace; }

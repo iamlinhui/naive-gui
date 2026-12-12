@@ -8,7 +8,6 @@
 import { DEFAULT_PORTS, DEFAULT_LISTEN_PORT, type Profile, type ProxyHop, type ProxyChain } from "./schema";
 import { decodeUserinfo, parseHostPort } from "./codec";
 import { newProfile } from "./schema";
-import { renderConfig } from "./render";
 
 export class ImportError extends Error {
   constructor(message: string, public detail?: string) {
@@ -150,9 +149,4 @@ export function importFromText(text: string): { kind: "url" | "config"; profile:
   if (t.startsWith("naive+")) return { kind: "url", profile: parseNaiveShareUrl(t) };
   if (t.startsWith("{")) return { kind: "config", profile: parseConfigJson(t) };
   throw new ImportError("无法识别输入:支持 naive+ 分享链接或 config.json");
-}
-
-/** 往返检查:render(parse(cfg)) 应与 cfg 语义一致(单测用) */
-export function roundTrip(profile: Profile): string {
-  return renderConfig(profile) as unknown as string;
 }

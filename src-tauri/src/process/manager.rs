@@ -10,7 +10,7 @@
 //! 所有权结构:Child 由 exit-watcher 任务持有;stop 经 oneshot 通道通知;
 //! 重启由 exit-watcher 直接调 spawn_runtime(共享 app + inner)。
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -24,8 +24,11 @@ use tokio::sync::Mutex;
 use crate::error::{AppError, CmdResult};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+const MULTI_PORT_GRACE: Duration = Duration::from_millis(1500);
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
 const MAX_RESTARTS: u32 = 5;
+const STATE_LOG_MAX_BYTES: u64 = 512 * 1024;
+const NAIVE_LOG_MAX_BYTES: usize = 5 * 1024 * 1024;
 const BACKOFF: [Duration; 5] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
@@ -79,10 +82,18 @@ pub struct LogEvent {
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ListenAuth {
+    pub user: String,
+    pub pass: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct ListenEndpoint {
     pub proto: String,
     pub addr: String,
     pub port: u16,
+    #[serde(default)]
+    pub auth: Option<ListenAuth>,
 }
 
 /// 一次运行所需的全部上下文(重启复用)
@@ -96,12 +107,29 @@ pub struct StartCtx {
     pub auto_restart: bool,
 }
 
+/// 将监听地址与端口解析为本机可连接/绑定的 SocketAddr(0.0.0.0→127.0.0.1,::→::1,兼容带[]的 IPv6)
+pub fn parse_local_socket_addr(addr: &str, port: u16) -> Option<SocketAddr> {
+    let trimmed = addr.trim().trim_matches(['[', ']']);
+    let ip: IpAddr = match trimmed {
+        "0.0.0.0" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "::" => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other.parse().ok()?,
+    };
+    Some(SocketAddr::new(ip, port))
+}
+
 /// spawn 前预检:listen 端口已占用 → 立即报错,不让进程起又崩(§7.1)。
 /// 报错带上被占端口,前端可直接提示「端口 1080 已被占用」。
 /// SO_REUSEADDR 平台差异不适用 Windows(tcp_socket_win 直接 bind 失败)。
 async fn preflight_ports(listen: &[ListenEndpoint]) -> CmdResult<()> {
     for l in listen {
-        let sock = tokio::net::TcpListener::bind((local_addr(&l.addr).as_str(), l.port)).await;
+        let Some(sock_addr) = parse_local_socket_addr(&l.addr, l.port) else {
+            return Err(AppError::Bad(format!(
+                "本地监听地址无效: {}:{}",
+                l.addr, l.port
+            )));
+        };
+        let sock = tokio::net::TcpListener::bind(sock_addr).await;
         if sock.is_err() {
             return Err(AppError::Bad(format!(
                 "本地监听端口 {}:{} 已被占用,请更换端口或关闭占用程序",
@@ -149,7 +177,7 @@ fn now_ts() -> u64 {
         .unwrap_or(0)
 }
 
-/// emit 状态事件,并追加一行 JSON 到 runtime/current/state.log,
+/// emit 状态事件,并追加一行 JSON 到 runtime/current/state.log(超过 512KB 自动轮转截断),
 /// 用于事后与前端 ui.log 对账,判定事件是否真的离开后端。
 fn emit_state(app: &tauri::AppHandle, state: &RuntimeState) {
     use tauri::Emitter;
@@ -158,11 +186,17 @@ fn emit_state(app: &tauri::AppHandle, state: &RuntimeState) {
         .join("runtime")
         .join("current")
         .join("state.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&p)
-    {
+    let truncate = std::fs::metadata(&p)
+        .map(|m| m.len() > STATE_LOG_MAX_BYTES)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(&p) {
         use std::io::Write;
         let _ = writeln!(f, "{} {line}", now_ts());
     }
@@ -181,14 +215,6 @@ fn emit_log(app: &tauri::AppHandle, profile_id: &str, line: &str) {
             line: line.to_string(),
         },
     );
-}
-
-fn local_addr(addr: &str) -> String {
-    match addr {
-        "0.0.0.0" => Ipv4Addr::LOCALHOST.to_string(),
-        "::" => Ipv6Addr::LOCALHOST.to_string(),
-        other => other.trim_matches(['[', ']']).to_string(),
-    }
 }
 
 /// 启动自愈:上一实例被强杀/崩溃时,它 spawn 的 naive 会变成孤儿继续占着
@@ -229,6 +255,38 @@ pub fn cleanup_orphan_naive(app: &tauri::AppHandle) {
     let _ = std::fs::remove_file(&pid_path);
 }
 
+/// Unix(macOS/Linux) 启动自愈:依据 naive.pid 校验进程名含 naive 后发 SIGTERM 清理孤儿。
+#[cfg(unix)]
+pub fn cleanup_orphan_naive(app: &tauri::AppHandle) {
+    let pid_path = crate::paths::data_root(app)
+        .join("runtime")
+        .join("current")
+        .join("naive.pid");
+    let Ok(content) = std::fs::read_to_string(&pid_path) else {
+        return;
+    };
+    let pid = content.trim().to_string();
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        let _ = std::fs::remove_file(&pid_path);
+        return;
+    }
+    let is_naive = std::process::Command::new("ps")
+        .args(["-p", &pid, "-o", "comm="])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .to_lowercase()
+                .contains("naive")
+        })
+        .unwrap_or(false);
+    if is_naive {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .output();
+    }
+    let _ = std::fs::remove_file(&pid_path);
+}
+
 impl Manager {
     pub fn new(app: tauri::AppHandle) -> Arc<Self> {
         Arc::new(Self {
@@ -242,17 +300,35 @@ impl Manager {
     }
 
     pub async fn start(&self, ctx: StartCtx) -> CmdResult<()> {
-        let mut inner = self.inner.lock().await;
-        if !matches!(inner.state, RuntimeState::Idle)
-            && !matches!(inner.state, RuntimeState::Stopped { .. })
         {
-            return Err(AppError::AlreadyRunning(
-                inner.profile_id.clone().unwrap_or_default(),
-            ));
+            let mut inner = self.inner.lock().await;
+            if !matches!(inner.state, RuntimeState::Idle)
+                && !matches!(inner.state, RuntimeState::Stopped { .. })
+            {
+                return Err(AppError::AlreadyRunning(
+                    inner.profile_id.clone().unwrap_or_default(),
+                ));
+            }
+            // 在锁内立即占坑 Starting,防止并发 start_runtime 触发 TOCTOU 双启进程
+            inner.profile_id = Some(ctx.profile_id.clone());
+            inner.ready = false;
+            inner.stopping = false;
+            inner.restarts = 0;
+            inner.state = RuntimeState::Starting {
+                profile_id: ctx.profile_id.clone(),
+            };
         }
-        inner.restarts = 0;
-        drop(inner);
-        spawn_runtime(self.app.clone(), self.inner.clone(), ctx.clone()).await
+        if let Err(e) = spawn_runtime(self.app.clone(), self.inner.clone(), ctx).await {
+            let mut inner = self.inner.lock().await;
+            inner.profile_id = None;
+            inner.ready = false;
+            inner.stopping = false;
+            inner.started_at = None;
+            inner.stop_tx = None;
+            inner.state = RuntimeState::Idle;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub async fn stop(&self) -> CmdResult<()> {
@@ -306,6 +382,11 @@ async fn spawn_runtime(
     std::fs::create_dir_all(&ctx.config_dir)?;
     let config_path = ctx.config_dir.join("config.json");
     std::fs::write(&config_path, ctx.config_json.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+    }
 
     // §7.1:端口预检(被占则明确报错,避免进程起又崩后玄学「启动失败」)
     preflight_ports(&ctx.listen).await?;
@@ -350,31 +431,30 @@ async fn spawn_runtime(
         let _ = std::fs::write(ctx.config_dir.join("naive.pid"), pid.as_bytes());
     }
 
+    let starting_state = RuntimeState::Starting {
+        profile_id: ctx.profile_id.clone(),
+    };
     {
         let mut g = inner.lock().await;
         g.profile_id = Some(ctx.profile_id.clone());
         g.ready = false;
         g.started_at = Some(Instant::now());
         g.stopping = false;
-        g.state = RuntimeState::Starting {
-            profile_id: ctx.profile_id.clone(),
-        };
+        g.state = starting_state.clone();
     }
-    emit_state(
-        &app,
-        &RuntimeState::Starting {
-            profile_id: ctx.profile_id.clone(),
-        },
-    );
+    emit_state(&app, &starting_state);
     emit_log(
         &app,
         &ctx.profile_id,
         &format!("spawn naive (pid {pid}), config: {}", config_path.display()),
     );
+
+    let listen_count = ctx.listen.len().max(1);
+
     // ── stderr reader:日志事件 + ready 行检测 + **落盘** ──
     // 落盘动机:naive 秒退时(如端口冲突/证书错误/路径编码),若只有管道+异步
     // 任务,事件可能尚未派发或 UI 已放弃,失败原因随进程一起蒸发,用户只看到
-    // 玄学的「启动失败」。落盘后 runtime/current/naive.log 永久可查。
+    // 玄学的「启动失败」。落盘后 runtime/current/naive.log 永久可查(单次上限 5MB)。
     let log_path = ctx.config_dir.join("naive.log");
     let mut log_file = std::fs::File::create(&log_path).ok();
     {
@@ -383,23 +463,39 @@ async fn spawn_runtime(
         let profile_id = ctx.profile_id.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
+            let mut listening_seen = 0usize;
+            let mut written_bytes = 0usize;
             while let Ok(Some(line)) = lines.next_line().await {
                 emit_log(&app, &profile_id, &line);
-                if let Some(f) = log_file.as_mut() {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{line}");
+                if written_bytes < NAIVE_LOG_MAX_BYTES {
+                    if let Some(f) = log_file.as_mut() {
+                        use std::io::Write;
+                        if writeln!(f, "{line}").is_ok() {
+                            written_bytes += line.len() + 1;
+                        }
+                    }
                 }
                 // ready 行:naive 真实输出带日志前缀(如
                 // "[1008/213741:INFO:naive_proxy_bin.cc(479)] Listening on socks://127.0.0.1:3081"),
-                // 不能用 starts_with,否则永远判不到 ready。
+                // 不能用 starts_with;多监听端点时需等全部端点 Listening 就绪,防止双端口竞态。
                 if line.contains("Listening on ") {
-                    let mut g = inner.lock().await;
-                    if !g.ready {
-                        g.ready = true;
-                        g.state = RuntimeState::Running {
-                            profile_id: profile_id.clone(),
+                    listening_seen += 1;
+                    if listening_seen >= listen_count {
+                        let to_emit = {
+                            let mut g = inner.lock().await;
+                            if !g.ready && matches!(g.state, RuntimeState::Starting { .. }) {
+                                g.ready = true;
+                                g.state = RuntimeState::Running {
+                                    profile_id: profile_id.clone(),
+                                };
+                                Some(g.state.clone())
+                            } else {
+                                None
+                            }
                         };
-                        emit_state(&app, &g.state);
+                        if let Some(st) = to_emit {
+                            emit_state(&app, &st);
+                        }
                     }
                 }
             }
@@ -415,20 +511,19 @@ async fn spawn_runtime(
         let listen = ctx.listen.clone();
         let profile_id = ctx.profile_id.clone();
         tokio::spawn(async move {
-            let deadline = Instant::now() + READY_TIMEOUT;
+            let started = Instant::now();
+            let deadline = started + READY_TIMEOUT;
             while Instant::now() < deadline {
-                // 先看日志路径是否已 ready(stderr reader 已置位)
                 {
                     let g = inner.lock().await;
                     if g.ready || !matches!(g.state, RuntimeState::Starting { .. }) {
-                        return; // 已 ready 或已退出/停止
+                        return;
                     }
                 }
-                // 端口探测:任意 listen 端口可连即 ready
-                let mut any = false;
+                // 端口探测:优先确认全部 listen 端口可连;超过 1.5s 后任意一端口可连即兜底放行
+                let mut ok_count = 0usize;
                 for l in &listen {
-                    let addr = format!("{}:{}", local_addr(&l.addr), l.port);
-                    if let Ok(sock) = addr.parse::<SocketAddr>() {
+                    if let Some(sock) = parse_local_socket_addr(&l.addr, l.port) {
                         if tokio::time::timeout(
                             Duration::from_millis(300),
                             TcpStream::connect(sock),
@@ -437,19 +532,27 @@ async fn spawn_runtime(
                         .map(|r| r.is_ok())
                         .unwrap_or(false)
                         {
-                            any = true;
-                            break;
+                            ok_count += 1;
                         }
                     }
                 }
-                if any {
-                    let mut g = inner.lock().await;
-                    if !g.ready && matches!(g.state, RuntimeState::Starting { .. }) {
-                        g.ready = true;
-                        g.state = RuntimeState::Running {
-                            profile_id: profile_id.clone(),
-                        };
-                        emit_state(&app, &g.state);
+                let all_ready = ok_count == listen.len();
+                let partial_ready = ok_count > 0 && started.elapsed() >= MULTI_PORT_GRACE;
+                if all_ready || partial_ready {
+                    let to_emit = {
+                        let mut g = inner.lock().await;
+                        if !g.ready && matches!(g.state, RuntimeState::Starting { .. }) {
+                            g.ready = true;
+                            g.state = RuntimeState::Running {
+                                profile_id: profile_id.clone(),
+                            };
+                            Some(g.state.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(st) = to_emit {
+                        emit_state(&app, &st);
                         emit_log(&app, &profile_id, "(ready 由端口探测确认)");
                     }
                     return;
@@ -511,20 +614,20 @@ async fn finalize(
 ) {
     // 进程已退出:清理 pidfile(重启路径会重新写入)
     let _ = std::fs::remove_file(ctx.config_dir.join("naive.pid"));
-    let uptime = {
+    let (uptime, stopped_state) = {
         let mut g = inner.lock().await;
         let up = g.started_at.map(|t| t.elapsed());
-        g.state = RuntimeState::Stopped {
+        let st = RuntimeState::Stopped {
             profile_id: ctx.profile_id.clone(),
             reason,
             exit_code,
         };
+        g.state = st.clone();
         g.stop_tx = None;
         g.started_at = None;
-        up
+        (up, st)
     };
-    emit_state(app, &inner.lock().await.state.clone());
-    notify_stopped(app, inner).await;
+    emit_state(app, &stopped_state);
 
     // 崩溃自动重启(§7.5)。注意:crash → backoff 期间是「即将自动重启」,
     // 前端将其显示为 failed + 副行提示,而非转回 idle(避免按钮振荡)。
@@ -537,34 +640,34 @@ async fn finalize(
     }
 
     let stable = uptime.map(|d| d >= STABLE_UPTIME).unwrap_or(false);
-    {
+    let backoff_opt: Option<Duration> = {
         let mut g = inner.lock().await;
         if stable {
             g.restarts = 0;
         }
         if g.restarts >= MAX_RESTARTS {
+            // 放弃重启:语义为启动失败(failed-to-start),前端据此显示「↻ 重试」而非卡在处理中
+            let failed = RuntimeState::Stopped {
+                profile_id: ctx.profile_id.clone(),
+                reason: StopReason::FailedToStart,
+                exit_code,
+            };
+            g.state = failed.clone();
+            drop(g);
             emit_log(
                 app,
                 &ctx.profile_id,
                 &format!("已达最大自动重启次数({MAX_RESTARTS}),停止重试"),
             );
-            // 放弃重启:语义为启动失败(failed-to-start),前端据此显示「↻ 重试」而非卡在处理中
-            g.state = RuntimeState::Stopped {
-                profile_id: ctx.profile_id.clone(),
-                reason: StopReason::FailedToStart,
-                exit_code,
-            };
-            drop(g);
-            emit_state(app, &inner.lock().await.state.clone());
+            emit_state(app, &failed);
             return;
         }
         let idx = (g.restarts as usize).min(BACKOFF.len() - 1);
         g.restarts += 1;
-        BACKOFF[idx]
+        Some(BACKOFF[idx])
     };
-    let backoff = {
-        let g = inner.lock().await;
-        BACKOFF[((g.restarts - 1) as usize).min(BACKOFF.len() - 1)]
+    let Some(backoff) = backoff_opt else {
+        return;
     };
     emit_log(
         app,
@@ -592,9 +695,6 @@ fn spawn_runtime_task(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CmdResult<()>> + Send + 'static>> {
     Box::pin(spawn_runtime(app, inner, ctx))
 }
-
-/// stop() 的等待已改为轮询判终态(见 Manager::stop);此函数保留为 no-op 钩子。
-async fn notify_stopped(_app: &tauri::AppHandle, _inner: &Arc<Mutex<Inner>>) {}
 
 #[cfg(test)]
 mod wire_format_tests {
@@ -666,5 +766,30 @@ mod wire_format_tests {
             serde_json::to_string(&ev).unwrap(),
             r#"{"profileId":"p1","ts":123,"line":"hi"}"#
         );
+    }
+
+    #[test]
+    fn parse_local_socket_addr_handles_ipv4_and_ipv6() {
+        assert_eq!(
+            parse_local_socket_addr("127.0.0.1", 1080).unwrap().to_string(),
+            "127.0.0.1:1080"
+        );
+        assert_eq!(
+            parse_local_socket_addr("0.0.0.0", 1080).unwrap().to_string(),
+            "127.0.0.1:1080"
+        );
+        assert_eq!(
+            parse_local_socket_addr("::", 8080).unwrap().to_string(),
+            "[::1]:8080"
+        );
+        assert_eq!(
+            parse_local_socket_addr("::1", 8080).unwrap().to_string(),
+            "[::1]:8080"
+        );
+        assert_eq!(
+            parse_local_socket_addr("[::1]", 8080).unwrap().to_string(),
+            "[::1]:8080"
+        );
+        assert!(parse_local_socket_addr("localhost", 1080).is_none());
     }
 }

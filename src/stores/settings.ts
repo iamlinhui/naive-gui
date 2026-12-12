@@ -67,6 +67,17 @@ export const useSettingsStore = defineStore("settings", () => {
     await api.setSettings(settings.value);
   }
 
+  async function cycleTheme() {
+    const order = ["auto", "dark", "light"] as const;
+    const idx = order.indexOf(settings.value.theme as (typeof order)[number]);
+    settings.value.theme = order[(idx + 1) % order.length];
+    try {
+      await persist();
+    } catch {
+      /* 非 Tauri 环境忽略 */
+    }
+  }
+
   /**
    * 解析生效二进制 + 版本检测:后端按「显式路径 → 程序同目录」顺序解析,
    * 路径留空也能拿到打包自带的 naive.exe(§5.4)。
@@ -108,12 +119,15 @@ export const useSettingsStore = defineStore("settings", () => {
 
   async function init() {
     await listen<boolean>("sysproxy:healed", () => {
-      refreshSysproxy();
+      void refreshSysproxy();
+    });
+    await listen<boolean>("sysproxy:changed", () => {
+      void refreshSysproxy();
     });
   }
 
   return {
     settings, sysproxy, naiveVersion, naiveBinary, naiveBinarySource, dataDir, systemDark, effectiveTheme,
-    load, persist, refreshSysproxy, refreshNaiveBinary, detect, init,
+    load, persist, cycleTheme, refreshSysproxy, refreshNaiveBinary, detect, init,
   };
 });

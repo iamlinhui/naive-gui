@@ -2,26 +2,67 @@
 //! profiles.json / settings.json / sysproxy.snapshot.json 都走这里。
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::error::{AppError, CmdResult};
 
-/// 原子写:临时文件 + rename(§6.2)
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}.{nanos}", std::process::id())
+}
+
+/// 原子写:串行写锁 + 唯一临时文件 + sync_all + 备份交换(防 Windows 删后崩溃丢数据)
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> CmdResult<()> {
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+
+    let suffix = unique_suffix();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{suffix}.tmp"));
     let data = serde_json::to_string_pretty(value)?;
-    fs::write(&tmp, data.as_bytes())?;
-    // Windows rename 目标存在时需先移除
-    if path.exists() {
-        fs::remove_file(path)?;
+
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+
+    if cfg!(windows) && path.exists() {
+        let bak = path.with_file_name(format!(".{file_name}.{suffix}.bak"));
+        if bak.exists() {
+            let _ = fs::remove_file(&bak);
+        }
+        fs::rename(path, &bak)?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::rename(&bak, path);
+            let _ = fs::remove_file(&tmp);
+            return Err(AppError::Io(e));
+        }
+        let _ = fs::remove_file(&bak);
+    } else if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::Io(e));
+    }
+
     Ok(())
 }
 
@@ -31,8 +72,8 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> CmdResult<T> {
     match serde_json::from_str(&data) {
         Ok(v) => Ok(v),
         Err(e) => {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let backup = PathBuf::from(format!("{}.corrupt-{}", path.display(), ts));
@@ -51,4 +92,39 @@ pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> CmdRe
         return Ok(T::default());
     }
     read_json(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Sample {
+        name: String,
+        count: u32,
+    }
+
+    #[test]
+    fn write_json_atomic_creates_and_overwrites_cleanly() {
+        let dir = std::env::temp_dir().join(format!("naive_gui_store_test_{}", unique_suffix()));
+        let file = dir.join("sample.json");
+
+        let v1 = Sample {
+            name: "first".into(),
+            count: 1,
+        };
+        write_json_atomic(&file, &v1).unwrap();
+        let r1: Sample = read_json(&file).unwrap();
+        assert_eq!(r1, v1);
+
+        let v2 = Sample {
+            name: "second".into(),
+            count: 2,
+        };
+        write_json_atomic(&file, &v2).unwrap();
+        let r2: Sample = read_json(&file).unwrap();
+        assert_eq!(r2, v2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,5 +1,6 @@
 //! naive-gui 入口(DESIGN.md §14)。
 
+mod autostart;
 mod commands;
 mod error;
 mod nettest;
@@ -43,13 +44,10 @@ pub fn run() {
             });
             // 启动自愈:清理上一实例被强杀/崩溃后遗留的孤儿 naive(pidfile),
             // 否则孤儿一直占着监听端口 → preflight 拒绝 → 用户只看到「端口被占用」
-            #[cfg(windows)]
-            {
-                let h2 = handle.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    process::manager::cleanup_orphan_naive(&h2);
-                });
-            }
+            let h2 = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                process::manager::cleanup_orphan_naive(&h2);
+            });
             // 系统托盘(UI_SPEC §8.1):常驻图标 + 显示/断开/退出菜单
             tray::build(app.handle())?;
             Ok(())
@@ -58,7 +56,6 @@ pub fn run() {
             commands::list_profiles,
             commands::save_profile,
             commands::delete_profile,
-            commands::duplicate_profile,
             commands::reorder_profiles,
             commands::start_runtime,
             commands::stop_runtime,
@@ -72,7 +69,8 @@ pub fn run() {
             commands::set_settings,
             commands::detect_naive_binary,
             commands::resolve_naive_binary,
-            commands::open_path,
+            commands::open_data_dir,
+            commands::pick_naive_binary,
             commands::get_app_dir,
         ])
         .on_window_event(|window, event| {

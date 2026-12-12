@@ -13,7 +13,7 @@ describe("render: 基础渲染", () => {
     const p = base();
     const cfg = renderConfig(p);
     expect(cfg).toEqual({
-      listen: ["socks://127.0.0.1:1080"],
+      listen: ["socks://127.0.0.1:1080", "http://127.0.0.1:8080"],
       proxy: "https://u:p@example.com:443",
       log: "",
     });
@@ -149,6 +149,6 @@ describe("render: 代理链", () => {
   it("renderConfigJson 输出 2 空格缩进带尾换行", () => {
     const s = renderConfigJson(base());
     expect(s.endsWith("\n")).toBe(true);
-    expect(JSON.parse(s).listen).toEqual(["socks://127.0.0.1:1080"]);
+    expect(JSON.parse(s).listen).toEqual(["socks://127.0.0.1:1080", "http://127.0.0.1:8080"]);
   });
 });

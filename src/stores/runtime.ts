@@ -3,7 +3,7 @@
  */
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
-import { api, listen, type RuntimeState, type LogEvent, type TestReport } from "../lib/ipc";
+import { api, listen, type ListenEndpointIn, type RuntimeState, type LogEvent, type TestReport } from "../lib/ipc";
 import type { ListenEndpoint, Profile } from "../lib/schema";
 import { renderConfigJson } from "../lib/render";
 import { validateProfile, hasErrors } from "../lib/validate";
@@ -16,15 +16,26 @@ function trace(line: string) {
   void api.appTrace(line).catch(() => {});
 }
 
+function toListenIn(listenEps: ListenEndpoint[]): ListenEndpointIn[] {
+  return listenEps.map((l) => ({
+    proto: l.proto,
+    addr: l.addr,
+    port: l.port,
+    ...(l.auth?.user ? { auth: { user: l.auth.user, pass: l.auth.pass } } : {}),
+  }));
+}
+
 type Phase = "idle" | "starting" | "running" | "stopping" | "failed";
 
 export const useRuntimeStore = defineStore("runtime", () => {
   const phase = ref<Phase>("idle");
   const activeProfileId = ref<string | null>(null);
+  const lastFailedProfileId = ref<string | null>(null);
   const stopReason = ref<string>("");
   const logs = ref<{ ts: number; line: string }[]>([]);
   const autoScroll = ref(true);
   const lastReport = ref<TestReport | null>(null);
+  const testing = ref(false);
 
   /** 连接动作发起后置位,防止 UI 重入 */
   const switching = ref(false);
@@ -36,6 +47,11 @@ export const useRuntimeStore = defineStore("runtime", () => {
   /** 用户主动放弃(重试按钮/停止后):屏蔽后台自动重启的 starting 事件,直到下一次手动连接 */
   let suppressAutoRestart = false;
 
+  function pushLog(line: string) {
+    logs.value.push({ ts: Math.floor(Date.now() / 1000), line });
+    if (logs.value.length > LOG_RING) logs.value.splice(0, logs.value.length - LOG_RING);
+  }
+
   function applyState(s: RuntimeState) {
     // 轨迹落盘:与后端 state.log 对账,判断事件是否真的到达 WebView
     trace(`apply ${s.state}${"reason" in s ? `(${s.reason})` : ""} suppress=${suppressAutoRestart}`);
@@ -43,18 +59,21 @@ export const useRuntimeStore = defineStore("runtime", () => {
       case "idle":
         phase.value = "idle";
         activeProfileId.value = null;
-        lastReport.value = null; // 断开:清掉旧延迟徽章(侧栏顶部),避免陈旧值
+        lastFailedProfileId.value = null;
+        lastReport.value = null; // 断开:清掉旧延迟徽章,避免陈旧值
         break;
       case "starting":
         // 自动重启的 starting:若用户已主动放弃(点过停止/重试失败),不再接管 UI
         if (suppressAutoRestart) break;
         phase.value = "starting";
         activeProfileId.value = s.profileId;
+        lastFailedProfileId.value = null;
         break;
       case "running":
         if (suppressAutoRestart) break;
         phase.value = "running";
         activeProfileId.value = s.profileId;
+        lastFailedProfileId.value = null;
         break;
       case "stopping":
         phase.value = "stopping";
@@ -64,6 +83,7 @@ export const useRuntimeStore = defineStore("runtime", () => {
         // UI 显示「↻ 重试」,避免退避期间按钮在 处理中/连接 间振荡。
         phase.value = s.reason === "user" ? "idle" : "failed";
         activeProfileId.value = null;
+        lastFailedProfileId.value = s.reason === "user" ? null : s.profileId;
         lastReport.value = null; // 进程已退出,旧延迟徽章一并清掉
         stopReason.value =
           s.reason === "crash" ? `进程异常退出(exit=${s.exitCode ?? "?"}),自动重启中` :
@@ -88,7 +108,10 @@ export const useRuntimeStore = defineStore("runtime", () => {
     }
   }
 
-  async function connect(profile: Profile, opts: { sysProxyBypass: string; autoSysProxy: boolean; onSysProxy?: (on: boolean) => void }) {
+  async function connect(
+    profile: Profile,
+    opts: { sysProxyBypass: string; autoSysProxy: boolean; onSysProxy?: (on: boolean) => void | Promise<void> },
+  ) {
     const issues = validateProfile(profile);
     if (hasErrors(issues)) {
       return { ok: false as const, issues };
@@ -100,17 +123,15 @@ export const useRuntimeStore = defineStore("runtime", () => {
     suppressAutoRestart = false; // 用户主动连接:恢复事件接收
     logs.value = [];
     lastReport.value = null; // 新一轮连接:旧延迟徽章失效
+    lastFailedProfileId.value = null;
     stopReason.value = "";
     try {
       const configJson = renderConfigJson(profile);
-      const listen: ListenEndpoint[] = profile.listen.map((l) => ({ proto: l.proto, addr: l.addr, port: l.port }));
+      const listen = toListenIn(profile.listen);
       trace(`connect:start profile=${profile.id}`);
       await api.startRuntime(profile.id, configJson, listen, true);
       trace(`connect:startRuntime returned, phase=${phase.value}`);
       // ★ 竞态修复:invoke 往返期间 Rust 的 starting/running/stopped 事件可能已先到达。
-      // naive 就绪仅需 ~2ms("Listening on" 秒出),running 常在 startRuntime 返回前就绪;
-      // 若这里无条件覆写回 starting,后续再无第二个事件 → UI 永远卡「处理中」。
-      // (as Phase 显式拓宽:避开函数头 guard 跨 await 残留的旧窄化)
       const cur = phase.value as Phase;
       if (cur !== "running" && cur !== "failed") {
         phase.value = "starting";
@@ -120,10 +141,12 @@ export const useRuntimeStore = defineStore("runtime", () => {
       trace(`connect:waitRunning ok=${ok} phase=${phase.value}`);
       if (!ok) {
         suppressAutoRestart = true; // 不再被后台重启的 starting/running 接管 UI
-        // 兜底:15s 内始终未到 running(也未收到 failed 事件)时,不能把 UI
-        // 留在 starting —— 否则状态栏永远是「处理中」。落成 failed 展示「重试」。
+        lastFailedProfileId.value = profile.id;
+        // 兜底:15s 内始终未到 running 时停掉后台可能仍在悬挂的进程,避免 UI 落成 failed 后孤儿进程继续占端口
         if (phase.value === "starting") {
+          await api.stopRuntime().catch(() => {});
           phase.value = "failed";
+          activeProfileId.value = null;
           if (!stopReason.value) stopReason.value = "启动超时(15s 未就绪),详见诊断日志";
           trace(`connect:timeout fallback → failed`);
         }
@@ -132,18 +155,19 @@ export const useRuntimeStore = defineStore("runtime", () => {
         const httpEp = profile.listen.find((l) => l.proto === "http");
         if (httpEp) {
           await api.sysproxyEnable(httpEp.port, opts.sysProxyBypass);
-          opts.onSysProxy?.(true);
+          await opts.onSysProxy?.(true);
         }
       }
       return { ok, issues };
     } catch (e) {
-      // Tauri invoke 以 {code,message} 对象 reject;String(e) 会变 "[object Object]",
-      // 必须提取 message(如「本地监听端口 3080 已被占用」)才有诊断价值。
+      // Tauri invoke 以 {code,message} 对象 reject;String(e) 会变 "[object Object]"
       const err = e as { message?: string } | string;
       const msg = typeof err === "string" ? err : (err?.message ?? JSON.stringify(e));
       trace(`connect:startRuntime rejected: ${msg}`);
       stopReason.value = msg;
+      lastFailedProfileId.value = profile.id;
       phase.value = "failed";
+      activeProfileId.value = null;
       return { ok: false as const, issues: [] };
     } finally {
       switching.value = false;
@@ -152,18 +176,12 @@ export const useRuntimeStore = defineStore("runtime", () => {
 
   /**
    * 等待就绪:事件优先,每 500ms 轮询 Rust 权威状态兜底。
-   * 动机(实测):`runtime:state` 事件在某些时序下不到达 WebView(naive 2ms 就绪,
-   * running 事件丢失 → UI 永远卡「处理中」)。invoke 通道本身可靠(start_runtime
-   * 能落地),故轮询 runtime_status 做真相校准 —— 即使事件桥完全失效,
-   * UI 也会在 ≤500ms 内收敛到真实状态。
    */
   async function waitRunning(profileId: string, timeoutMs: number): Promise<boolean> {
     const t0 = Date.now();
     for (;;) {
-      // 事件路径若可用,phase 早已推进 → 立即返回
       if (phase.value === "running" && activeProfileId.value === profileId) return true;
       if (phase.value === "failed" || phase.value === "idle") return false;
-      // 轮询权威状态(失败不致命,继续等事件)
       try {
         const s: RuntimeState = await api.runtimeStatus();
         if (s.state === "running" || s.state === "stopped" || s.state === "idle") {
@@ -172,7 +190,7 @@ export const useRuntimeStore = defineStore("runtime", () => {
             trace(`waitRunning: poll → running(${s.profileId})`);
             return true;
           }
-          if (s.state === "stopped" || s.state === "idle") return false; // applyState 已落 failed/idle
+          if (s.state === "stopped" || s.state === "idle") return false;
         }
       } catch { /* IPC 不可用:退回事件驱动 */ }
       if (Date.now() - t0 > timeoutMs) return false;
@@ -194,6 +212,9 @@ export const useRuntimeStore = defineStore("runtime", () => {
       } catch { /* 快照不存在则忽略 */ }
     }
     phase.value = "idle";
+    activeProfileId.value = null;
+    lastFailedProfileId.value = null;
+    lastReport.value = null;
     stopReason.value = "";
   }
 
@@ -203,7 +224,7 @@ export const useRuntimeStore = defineStore("runtime", () => {
    */
   async function switchTo(
     next: Profile,
-    opts: { sysProxyBypass: string; autoSysProxy: boolean; onSysProxy?: (on: boolean) => void },
+    opts: { sysProxyBypass: string; autoSysProxy: boolean; onSysProxy?: (on: boolean) => void | Promise<void> },
   ) {
     if (phase.value === "running" || phase.value === "starting") {
       await disconnect(true);
@@ -211,11 +232,24 @@ export const useRuntimeStore = defineStore("runtime", () => {
     return connect(next, opts);
   }
 
-  async function runTest(listen: ListenEndpoint[]) {
-    lastReport.value = await api.testConnectivity(
-      listen.map((l) => ({ proto: l.proto, addr: l.addr, port: l.port })),
-    );
-    return lastReport.value;
+  async function runTest(listenEps: ListenEndpoint[]) {
+    testing.value = true;
+    try {
+      const report = await api.testConnectivity(toListenIn(listenEps));
+      lastReport.value = report;
+      const l2 = report.l2;
+      if (l2 && l2.result !== "ok") {
+        const detail =
+          l2.result === "local-tcp-fail" ? "本地端口不可达" :
+          l2.result === "proxy-handshake-fail" ? "代理握手或认证失败" :
+          l2.result === "timeout" ? "隧道请求超时" :
+          l2.detail;
+        pushLog(`[连通性测试] 失败: ${detail}`);
+      }
+      return report;
+    } finally {
+      testing.value = false;
+    }
   }
 
   function clearLogs() {
@@ -223,7 +257,7 @@ export const useRuntimeStore = defineStore("runtime", () => {
   }
 
   return {
-    phase, activeProfileId, stopReason, logs, autoScroll, lastReport, switching,
+    phase, activeProfileId, lastFailedProfileId, stopReason, logs, autoScroll, lastReport, testing, switching,
     isRunning, isBusy, canEdit,
     init, connect, disconnect, switchTo, runTest, clearLogs,
   };

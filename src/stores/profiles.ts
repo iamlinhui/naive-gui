@@ -25,7 +25,7 @@ export const useProfilesStore = defineStore("profiles", () => {
 
   const current = computed(() => profiles.value.find((p) => p.id === currentId.value) ?? null);
   const isDirty = computed(() => currentId.value !== null && dirty.value.has(currentId.value));
-  /** 该 id 是否从未保存到磁盘(dirty 集合中的都是) */
+  /** 该 id 是否存在未保存更改 */
   function isUnsaved(id: string): boolean {
     return dirty.value.has(id);
   }
@@ -57,7 +57,8 @@ export const useProfilesStore = defineStore("profiles", () => {
   }
 
   function markDirty(id?: string) {
-    dirty.value.add(id ?? currentId.value ?? "");
+    const target = id ?? currentId.value;
+    if (target) dirty.value.add(target);
   }
 
   async function save(profile: Profile) {
@@ -70,12 +71,12 @@ export const useProfilesStore = defineStore("profiles", () => {
 
   async function remove(id: string) {
     const p = profiles.value.find((x) => x.id === id);
-    // 未保存的(仅内存中)直接移除;已保存的先调后端删除
-    if (p && !dirty.value.has(id)) {
+    if (p) {
+      // 无论是否标脏都尝试通知后端删除:已落盘的档案被修改后也会在 dirty 中,
+      // 若仅删非 dirty 项会导致修改后删除的档案下次重启"复活";纯新建未落盘项的 not-found 由 catch 忽略。
       try {
         await api.deleteProfile(id);
       } catch (e) {
-        // 磁盘上也没有(从未保存过)→ 忽略,继续本地移除
         console.warn("deleteProfile:", e);
       }
     }
@@ -92,14 +93,13 @@ export const useProfilesStore = defineStore("profiles", () => {
     if (fromIndex < 0 || fromIndex === toIndex) return;
     const [moved] = profiles.value.splice(fromIndex, 1);
     profiles.value.splice(toIndex, 0, moved);
-    persistOrder();
+    void persistOrder();
   }
 
   /** 把当前列表顺序写回磁盘(删除时也顺带保持顺序) */
   async function persistOrder() {
     try {
-      const { api: a } = await import("../lib/ipc");
-      await a.reorderProfiles(profiles.value.map((p) => p.id));
+      await api.reorderProfiles(profiles.value.map((p) => p.id));
     } catch (e) {
       console.warn("reorder 持久化失败(未保存的配置尚不在磁盘,忽略):", e);
     }
@@ -107,9 +107,6 @@ export const useProfilesStore = defineStore("profiles", () => {
 
   /**
    * 重命名(UI_SPEC §8:侧栏右键 → 名称输入,enter 确认)。
-   * 校验放在 store 而非组件:空名违反 zod 的 `name: z.string().min(1).trim()`,
-   * 重名会让侧栏无法区分条目 —— 两者都必须挡住,不能只靠 UI 提示。
-   * 改名走 dirty 流程(不立即写盘),与用户编辑其它字段一致:改完按「保存」才落盘。
    */
   function rename(id: string, rawName: string): RenameResult {
     const p = profiles.value.find((x) => x.id === id);
@@ -128,10 +125,6 @@ export const useProfilesStore = defineStore("profiles", () => {
 
   /**
    * 复制档案(侧栏右键)。
-   * 本地克隆而非调后端 duplicate_profile,有三个原因:
-   *  1. 后端按 id 查磁盘,未保存的新档案会 NotFound 直接失败;
-   *  2. 后端 push 到列表末尾,而这里要插在源之后(与原型一致,便于对照);
-   *  3. 副本保持 dirty,用户可先改名再保存,不会产生一堆「xxx (副本)」垃圾条目。
    */
   function duplicate(id: string): Profile | null {
     const idx = profiles.value.findIndex((p) => p.id === id);
@@ -142,9 +135,6 @@ export const useProfilesStore = defineStore("profiles", () => {
     let k = 2;
     while (profiles.value.some((x) => x.name === n)) n = `${base} ${k++}`;
     const now = Date.now();
-    // 深拷贝:nested 的 server/listen/advanced/debug 必须独立,否则副本与源共享数组引用,
-    // 改一个另一个跟着变。先 toRaw 脱离 Vue reactive proxy —— structuredClone 直接吃
-    // proxy 在部分环境会抛 DataCloneError,且 toRaw 拿到的嵌套对象本身就是 raw 的。
     const dup: Profile = {
       ...structuredClone(toRaw(src)),
       id: crypto.randomUUID(),

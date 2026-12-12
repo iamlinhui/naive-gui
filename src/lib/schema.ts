@@ -104,7 +104,10 @@ export function newProfile(name: string): Profile {
     updatedAt: now,
   server: [{ scheme: "https", host: "", port: 443 }],
     routingMode: "single",
-    listen: [{ proto: "socks", addr: "127.0.0.1", port: 1080 }],
+    listen: [
+      { proto: "socks", addr: "127.0.0.1", port: 1080 },
+      { proto: "http", addr: "127.0.0.1", port: 8080 },
+    ],
     advanced: {},
     debug: { log: "stderr" },
   };

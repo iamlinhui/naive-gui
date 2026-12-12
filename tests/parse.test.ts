@@ -107,7 +107,7 @@ describe("parse × render: 往返", () => {
   it("分享链接 → render 得到标准 config", () => {
     const p = parseNaiveShareUrl("naive+https://user:pass@example.com#t");
     expect(renderConfig(p)).toEqual({
-      listen: ["socks://127.0.0.1:1080"],
+      listen: ["socks://127.0.0.1:1080", "http://127.0.0.1:8080"],
       proxy: "https://user:pass@example.com:443",
       log: "",
     });

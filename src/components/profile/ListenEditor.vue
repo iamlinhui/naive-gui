@@ -1,101 +1,129 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { NInputNumber, NSelect, NButton, NButtonGroup, useMessage } from "naive-ui";
+import { NInputNumber, NSwitch, NButton } from "naive-ui";
 import type { Profile } from "../../lib/schema";
 import type { ValidationIssue } from "../../lib/validate";
 
 const props = defineProps<{ profile: Profile; issues: ValidationIssue[] }>();
-const emit = defineEmits<{ change: [] }>();
-const message = useMessage();
+const emit = defineEmits<{ change: []; gotoAdv: [] }>();
 
-const listenIssue = (i: number) => props.issues.find((x) => x.kind === "listen" && x.index === i && x.severity === "error");
+const httpEp = computed(() => props.profile.listen.find((l) => l.proto === "http"));
+const socksEp = computed(() => props.profile.listen.find((l) => l.proto === "socks"));
 
-const protoOptions = [
-  { label: "socks", value: "socks" },
-  { label: "http", value: "http" },
-];
-const addrOptions = [
-  { label: "127.0.0.1", value: "127.0.0.1" },
-  { label: "0.0.0.0", value: "0.0.0.0" },
-  { label: "::1", value: "::1" },
-];
-
-/**
- * 当前监听命中的模板(与 mockup.html 的 tplOn 同源)。
- * 关键:端口无关,只按「协议 + 数量」结构匹配 —— 用户把 1080 改成别的,
- * 只要还是"单个 socks / socks+http 两条",按钮仍应高亮。
- * 旧实现要求端口精确等于 1080/8080,改端口后高亮就丢,是"选中逻辑不对"的根因。
- * 三态:socks / socks+http / custom(其余,含用户手改的任何形态)。
- */
-const tplOn = computed<"socks" | "socks+http" | "custom">(() => {
-  const l = props.profile.listen;
-  if (l.length === 1 && l[0].proto === "socks" && l[0].addr === "127.0.0.1") return "socks";
-  if (l.length === 2 && l[0].proto === "socks" && l[1].proto === "http") return "socks+http";
-  return "custom";
+const lanShare = computed({
+  get: () => props.profile.listen.some((l) => l.addr === "0.0.0.0"),
+  set: (on: boolean) => {
+    const nextAddr = on ? "0.0.0.0" : "127.0.0.1";
+    for (const l of props.profile.listen) {
+      if (l.addr !== "::1" && l.addr !== "::") {
+        l.addr = nextAddr;
+      }
+    }
+    emit("change");
+  },
 });
 
-function applyTpl(kind: "socks" | "socks+http" | "custom") {
-  if (kind === "custom") {
-    // 自定义 = 保留当前监听不动(原型语义),仅提示用户可自由增删
-    message.info("当前为自定义监听,可自由增删");
-    return;
+function toggleHttp(on: boolean) {
+  if (on && !httpEp.value) {
+    props.profile.listen.push({
+      proto: "http",
+      addr: lanShare.value ? "0.0.0.0" : "127.0.0.1",
+      port: 8080,
+    });
+    emit("change");
   }
-  if (kind === "socks") {
-    props.profile.listen = [{ proto: "socks", addr: "127.0.0.1", port: 1080 }];
-  } else {
-    props.profile.listen = [
-      { proto: "socks", addr: "127.0.0.1", port: 1080 },
-      { proto: "http", addr: "127.0.0.1", port: 8080 },
-    ];
+}
+
+function toggleSocks(on: boolean) {
+  if (on && !socksEp.value) {
+    props.profile.listen.unshift({
+      proto: "socks",
+      addr: lanShare.value ? "0.0.0.0" : "127.0.0.1",
+      port: 1080,
+    });
+    emit("change");
   }
-  emit("change");
 }
-function add() {
-  props.profile.listen.push({ proto: "socks", addr: "127.0.0.1", port: 1080 + props.profile.listen.length });
-  emit("change");
+
+function updateHttpPort(v: number | null) {
+  if (httpEp.value && v !== null) {
+    httpEp.value.port = v;
+    emit("change");
+  }
 }
-function del(i: number) {
-  if (props.profile.listen.length > 1) props.profile.listen.splice(i, 1);
-  emit("change");
+
+function updateSocksPort(v: number | null) {
+  if (socksEp.value && v !== null) {
+    socksEp.value.port = v;
+    emit("change");
+  }
 }
+
+const hasCustomListen = computed(() => {
+  const l = props.profile.listen;
+  return (
+    l.length > 2 ||
+    l.some((x) => x.addr === "::1" || x.addr === "::" || x.proto === "redir" || !!x.auth) ||
+    l.filter((x) => x.proto === "http").length > 1 ||
+    l.filter((x) => x.proto === "socks").length > 1
+  );
+});
+
+const listenErrors = computed(() =>
+  props.issues.filter((x) => x.kind === "listen" && x.severity === "error"),
+);
 </script>
 
 <template>
   <div class="card">
-    <div class="card-title">
-      本地监听
-      <!-- 预置模板:n-button-group 包三个,高亮 = tplOn(端口无关的结构匹配) -->
-      <div class="tpl-btns">
-        <n-button-group size="tiny">
-          <n-button :type="tplOn === 'socks' ? 'primary' : 'default'" @click="applyTpl('socks')">socks</n-button>
-          <n-button :type="tplOn === 'socks+http' ? 'primary' : 'default'" @click="applyTpl('socks+http')">socks+http</n-button>
-          <n-button :type="tplOn === 'custom' ? 'primary' : 'default'" @click="applyTpl('custom')">自定义</n-button>
-        </n-button-group>
-      </div>
+    <div class="card-title">本地代理 <span class="hint" style="margin: 0">一般保持默认即可</span></div>
+
+    <div class="field-row wide">
+      <label>HTTP 端口</label>
+      <template v-if="httpEp">
+        <n-input-number :value="httpEp.port" :min="1" :max="65535" size="small" style="width: 140px"
+          :show-button="false" @update:value="updateHttpPort" />
+        <span class="hint">用于系统代理（默认 8080）</span>
+      </template>
+      <template v-else>
+        <n-switch :value="false" size="small" @update:value="toggleHttp" />
+        <span class="hint">开启后可用于「系统代理」</span>
+      </template>
     </div>
-    <div v-for="(l, i) in profile.listen" :key="i" class="lrow" :class="{ 'lrow-err': listenIssue(i) }">
-      <n-select v-model:value="l.proto" :options="protoOptions" size="small" style="width: 100px"
-        @update:value="emit('change')" />
-      <n-select v-model:value="l.addr" :options="addrOptions" size="small" style="width: 124px"
-        @update:value="emit('change')" />
-      <n-input-number v-model:value="l.port" :min="1" :max="65535" size="small" style="width: 104px"
-        :show-button="false" @update:value="emit('change')" />
-      <span class="spacer"></span>
-      <n-button size="tiny" circle type="error" title="删除此监听" :disabled="profile.listen.length <= 1"
-        @click="del(i)">🗑</n-button>
-      <span class="hint err" v-if="listenIssue(i)" style="flex: 1">{{ listenIssue(i)?.message }}</span>
+
+    <div class="field-row wide">
+      <label>SOCKS5 端口</label>
+      <template v-if="socksEp">
+        <n-input-number :value="socksEp.port" :min="1" :max="65535" size="small" style="width: 140px"
+          :show-button="false" @update:value="updateSocksPort" />
+        <span class="hint">应用直连常用端口（默认 1080）</span>
+      </template>
+      <template v-else>
+        <n-switch :value="false" size="small" @update:value="toggleSocks" />
+        <span class="hint">开启 SOCKS5 本地代理端口</span>
+      </template>
     </div>
-    <n-button size="small" dashed style="margin-top: 10px" @click="add">＋ 添加监听</n-button>
-    <div class="note">
-      ⓘ socks:应用兼容性最好;http:可作为系统代理端点。<br />
-      ⚠ 多代理链模式下,监听与链<b>按位置一一配对</b>(V-P-07)。
+
+    <div class="field-row wide">
+      <label>允许局域网连接</label>
+      <n-switch v-model:value="lanShare" size="small" />
+      <span class="hint">允许同一 Wi-Fi 下的手机或其他设备使用此代理</span>
     </div>
+
+    <div v-for="(err, idx) in listenErrors" :key="idx" class="hint err" style="margin-top: 6px">
+      {{ err.message }}
+    </div>
+
+    <div class="custom-tip" v-if="hasCustomListen">
+      <span>当前包含自定义监听端点</span>
+      <n-button size="tiny" text type="info" @click="emit('gotoAdv')">去「高级」管理 →</n-button>
+    </div>
+
+    <div class="note">ⓘ 开启系统代理后，浏览器等软件会自动使用这里的端口上网。</div>
   </div>
 </template>
 
 <style scoped>
-.lrow { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.lrow-err { border-left: 2px solid var(--red); padding-left: 8px; border-radius: 2px; }
-.tpl-btns { margin-left: auto; }
-.note b { color: var(--text-dim); }
+.custom-tip { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);
+  display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
 </style>

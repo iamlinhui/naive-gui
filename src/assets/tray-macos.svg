@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- macOS template menu bar icon: pure black (#000000) + transparent only -->
+  <path
+    d="M 128 24 L 220 58 V 134 C 220 186 178 220 128 238 C 78 220 36 186 36 134 V 58 Z"
+    fill="none"
+    stroke="#000000"
+    stroke-width="20"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M 86 168 V 88 L 170 168 V 88"
+    fill="none"
+    stroke="#000000"
+    stroke-width="24"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

@@ -22,7 +22,12 @@ export type RuntimeState =
   | { state: "stopping"; profileId: string }
   | { state: "stopped"; profileId: string; reason: "user" | "crash" | "failed-to-start"; exitCode: number | null };
 export interface LogEvent { profileId: string; ts: number; line: string }
-export interface ListenEndpointIn { proto: string; addr: string; port: number }
+export interface ListenEndpointIn {
+  proto: string;
+  addr: string;
+  port: number;
+  auth?: { user: string; pass: string };
+}
 export interface EndpointResult { proto: string; port: number; ok: boolean }
 export type TestResult =
   | { result: "ok"; latencyMs: number }
@@ -48,7 +53,6 @@ export const api = {
   listProfiles: () => invoke<ProfileFile>("list_profiles"),
   saveProfile: (profile: unknown) => invoke<void>("save_profile", { profile }),
   deleteProfile: (id: string) => invoke<void>("delete_profile", { id }),
-  duplicateProfile: (id: string) => invoke<unknown>("duplicate_profile", { id }),
   reorderProfiles: (ids: string[]) => invoke<void>("reorder_profiles", { ids }),
 
   startRuntime: (profileId: string, configJson: string, listen: ListenEndpointIn[], autoRestart: boolean) =>
@@ -69,6 +73,10 @@ export const api = {
   detectNaiveBinary: (path: string) => invoke<{ ok: boolean; version?: string; error?: string }>("detect_naive_binary", { path }),
   /** 生效的 naive 二进制:显式路径或程序同目录自动发现;找不到时 path/source 为 null */
   resolveNaiveBinary: () => invoke<{ path: string | null; source: "explicit" | "bundled" | null }>("resolve_naive_binary"),
+  /** 在系统文件管理器中打开数据根目录或 runtime 目录 */
+  openDataDir: (subdir?: "runtime") => invoke<void>("open_data_dir", { subdir: subdir ?? null }),
+  /** 打开文件选择框挑选 naive 内核 */
+  pickNaiveBinary: () => invoke<string | null>("pick_naive_binary"),
   /** 生效数据目录(便携模式下为 <程序目录>/data) */
   getDataDir: () => invoke<{ path: string; portable: boolean }>("get_app_dir"),
 };

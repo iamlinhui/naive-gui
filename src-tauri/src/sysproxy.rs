@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use sysproxy::Sysproxy;
+use tauri::Emitter;
 
 use crate::error::{AppError, CmdResult};
 
@@ -14,12 +15,37 @@ use crate::error::{AppError, CmdResult};
 pub struct Snapshot {
     /// enable 前的原始 sysproxy 状态(全部字段)
     pub was_enable: bool,
+    #[serde(default)]
+    pub was_host: Option<String>,
+    #[serde(default)]
+    pub was_port: Option<u16>,
+    /// 保留兼容旧版本快照文件
+    #[serde(default)]
     pub was_server: String,
     pub was_bypass: String,
     /// 标记:当前快照是否由本进程创建(用于他杀自愈)
     pub by_this_app: bool,
     pub pid: u32,
     pub at: u64,
+}
+
+impl Snapshot {
+    /// 优先读显式 was_host/was_port,兼容旧格式 was_server("host:port")
+    pub fn restore_host_port(&self) -> (String, u16) {
+        if let (Some(h), Some(p)) = (&self.was_host, self.was_port) {
+            return (h.clone(), p);
+        }
+        if self.was_server.is_empty() {
+            return (String::new(), 0);
+        }
+        let mut parts = self.was_server.rsplitn(2, ':');
+        let port = parts
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(0);
+        let host = parts.next().unwrap_or("").to_string();
+        (host, port)
+    }
 }
 
 fn snapshot_path(app: &tauri::AppHandle) -> PathBuf {
@@ -42,7 +68,13 @@ pub async fn enable(
     if !snap_file.exists() {
         let snap = Snapshot {
             was_enable: sp.enable,
-            was_server: format!("{}:{}", sp.host, sp.port),
+            was_host: Some(sp.host.clone()),
+            was_port: Some(sp.port),
+            was_server: if sp.host.is_empty() {
+                String::new()
+            } else {
+                format!("{}:{}", sp.host, sp.port)
+            },
             was_bypass: sp.bypass.clone(),
             by_this_app: true,
             pid: std::process::id(),
@@ -62,7 +94,9 @@ pub async fn enable(
     tokio::task::spawn_blocking(move || new.set_system_proxy())
         .await
         .map_err(|e| AppError::SysProxy(e.to_string()))?
-        .map_err(|e| AppError::SysProxy(e.to_string()))
+        .map_err(|e| AppError::SysProxy(e.to_string()))?;
+    let _ = app.emit("sysproxy:changed", true);
+    Ok(())
 }
 
 pub async fn disable(app: &tauri::AppHandle) -> CmdResult<()> {
@@ -71,23 +105,13 @@ pub async fn disable(app: &tauri::AppHandle) -> CmdResult<()> {
         let snap: Snapshot = crate::store::read_json(&snap_file)?;
         let mut sp = get_sysproxy()?;
         sp.enable = snap.was_enable;
-        // server 可能是 host:port 串
-        let mut parts = snap.was_server.rsplitn(2, ':');
-        let port = parts
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(80);
-        let host = parts.next().unwrap_or("127.0.0.1").to_string();
-        if snap.was_server.is_empty() {
-            sp.host = "127.0.0.1".into();
-            sp.port = 80;
-        } else {
-            sp.host = host;
-            sp.port = port;
-        }
+        let (host, port) = snap.restore_host_port();
+        sp.host = host;
+        sp.port = port;
         sp.bypass = snap.was_bypass;
         let _ = tokio::task::spawn_blocking(move || sp.set_system_proxy()).await;
         let _ = std::fs::remove_file(&snap_file);
+        let _ = app.emit("sysproxy:changed", false);
     }
     Ok(())
 }
@@ -125,4 +149,43 @@ pub async fn heal_orphan_snapshot(app: &tauri::AppHandle, running: bool) -> CmdR
 /// 供退出清理调用
 pub async fn cleanup_on_exit(app: &tauri::AppHandle) {
     let _ = disable(app).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_restores_new_and_legacy_formats() {
+        let new_snap: Snapshot = serde_json::from_str(
+            r#"{
+                "was_enable": false,
+                "was_host": "",
+                "was_port": 0,
+                "was_server": "",
+                "was_bypass": "<local>",
+                "by_this_app": true,
+                "pid": 1,
+                "at": 100
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(new_snap.restore_host_port(), ("".to_string(), 0));
+
+        let legacy_snap: Snapshot = serde_json::from_str(
+            r#"{
+                "was_enable": true,
+                "was_server": "127.0.0.1:7890",
+                "was_bypass": "localhost",
+                "by_this_app": true,
+                "pid": 2,
+                "at": 200
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_snap.restore_host_port(),
+            ("127.0.0.1".to_string(), 7890)
+        );
+    }
 }

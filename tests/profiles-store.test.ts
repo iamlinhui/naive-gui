@@ -6,10 +6,11 @@
  *  - api.invoke 在非 Tauri 环境会抛(ipc.ts:39),但 rename/duplicate 是纯内存操作,不触达 api;
  *    reorder 会调 persistOrder(内部 try/catch 吞掉 IPC 失败),也不影响断言。
  */
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { useProfilesStore } from "../src/stores/profiles";
 import { newProfile } from "../src/lib/schema";
+import { api } from "../src/lib/ipc";
 
 function seed(store: ReturnType<typeof useProfilesStore>, names: string[]) {
   store.profiles = names.map((n) => newProfile(n));
@@ -133,8 +134,9 @@ describe("profilesStore.duplicate", () => {
     dup.server[0].host = "dup.example";
     expect(store.profiles[0].server[0].host).toBe("src.example"); // 源未被联动改
     // listen 数组也应是独立引用
-    dup.listen.push({ proto: "http", addr: "127.0.0.1", port: 8080 });
-    expect(store.profiles[0].listen.length).toBe(1);
+    const beforeLen = store.profiles[0].listen.length;
+    dup.listen.push({ proto: "http", addr: "127.0.0.1", port: 8081 });
+    expect(store.profiles[0].listen.length).toBe(beforeLen);
   });
 
   it("副本是新 id、标脏、时间戳更新", () => {
@@ -180,5 +182,24 @@ describe("profilesStore.reorder(既有语义回归)", () => {
   it("不存在的 id 是 no-op", () => {
     store.reorder("nope", 0);
     expect(store.profiles.map((p) => p.name)).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("profilesStore.remove", () => {
+  it("已修改(标脏)的档案删除时仍调后端 deleteProfile,防止重启复活", async () => {
+    setActivePinia(createPinia());
+    const store = useProfilesStore();
+    seed(store, ["alpha", "beta"]);
+    const targetId = store.profiles[0].id;
+    store.markDirty(targetId);
+    expect(store.isUnsaved(targetId)).toBe(true);
+
+    const spy = vi.spyOn(api, "deleteProfile").mockResolvedValue();
+    await store.remove(targetId);
+
+    expect(spy).toHaveBeenCalledWith(targetId);
+    expect(store.profiles.map((p) => p.name)).toEqual(["beta"]);
+    expect(store.isUnsaved(targetId)).toBe(false);
+    spy.mockRestore();
   });
 });
