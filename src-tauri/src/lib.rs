@@ -9,6 +9,7 @@ mod process;
 mod store;
 mod sysproxy;
 mod tray;
+mod updater;
 
 use tauri::Manager;
 
@@ -30,6 +31,7 @@ pub fn run() {
             paths::maybe_migrate_from_appdata(&handle);
             let runtime = process::Manager::new(handle.clone());
             app.manage(runtime);
+            app.manage(std::sync::Arc::new(updater::UpdateManager::default()));
 
             // 启动自愈:孤儿系统代理快照还原(§10.4)
             let h = handle.clone();
@@ -72,6 +74,12 @@ pub fn run() {
             commands::open_data_dir,
             commands::pick_naive_binary,
             commands::get_app_dir,
+            commands::app_version,
+            commands::check_update,
+            commands::download_update,
+            commands::cancel_update_download,
+            commands::install_update,
+            commands::open_release_url,
         ])
         .on_window_event(|window, event| {
             // 关闭按钮 → 按设置项 minimize_to_tray 决定:隐藏到托盘 或 真正退出

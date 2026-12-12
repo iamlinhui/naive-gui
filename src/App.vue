@@ -7,6 +7,7 @@ import {
 import { useProfilesStore } from "./stores/profiles";
 import { useRuntimeStore } from "./stores/runtime";
 import { useSettingsStore } from "./stores/settings";
+import { useUpdaterStore } from "./stores/updater";
 import AppLogo from "./components/AppLogo.vue";
 import TitleBar from "./components/TitleBar.vue";
 import ProfileSidebar from "./components/ProfileSidebar.vue";
@@ -14,10 +15,12 @@ import DetailPane from "./components/DetailPane.vue";
 import StatusBar from "./components/StatusBar.vue";
 import SettingsDialog from "./views/SettingsDialog.vue";
 import ImportDialog from "./views/ImportDialog.vue";
+import UpdateDialog from "./views/UpdateDialog.vue";
 
 const profilesStore = useProfilesStore();
 const runtimeStore = useRuntimeStore();
 const settingsStore = useSettingsStore();
+const updaterStore = useUpdaterStore();
 
 const showSettings = ref(false);
 const showImport = ref(false);
@@ -111,6 +114,7 @@ onMounted(async () => {
   await settingsStore.init();
   await profilesStore.load();
   await runtimeStore.init();
+  await updaterStore.init();
 
   const autoId = settingsStore.settings.autoConnectProfileId;
   if (autoId && runtimeStore.phase === "idle") {
@@ -129,6 +133,14 @@ onMounted(async () => {
     }
   }
 });
+
+// 每次运行首次连接成功后静默检查一次更新(优先走已建立的代理通道,不打扰用户)
+watch(
+  () => runtimeStore.isRunning,
+  (running) => {
+    if (running) void updaterStore.checkOnceSilent();
+  },
+);
 </script>
 
 <template>
@@ -161,6 +173,7 @@ onMounted(async () => {
 
         <SettingsDialog v-if="showSettings" @close="showSettings = false" />
         <ImportDialog v-if="showImport" @close="showImport = false" />
+        <UpdateDialog v-if="updaterStore.dialogOpen" />
       </div>
     </n-message-provider>
   </n-config-provider>

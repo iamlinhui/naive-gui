@@ -329,3 +329,60 @@ pub fn get_app_dir(app: AppHandle) -> CmdResult<Value> {
         "portable": portable,
     }))
 }
+
+/* ── updater ── */
+
+#[tauri::command]
+pub fn app_version() -> &'static str {
+    crate::updater::current_version()
+}
+
+#[tauri::command]
+pub async fn check_update(
+    manager: State<'_, std::sync::Arc<RuntimeManager>>,
+) -> CmdResult<crate::updater::UpdateInfo> {
+    crate::updater::check_update(&manager).await
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    runtime: State<'_, std::sync::Arc<RuntimeManager>>,
+    updater: State<'_, std::sync::Arc<crate::updater::UpdateManager>>,
+    url: String,
+    file_name: String,
+    kind: crate::updater::AssetKind,
+    checksum_url: Option<String>,
+) -> CmdResult<crate::updater::DownloadResult> {
+    updater
+        .download(&app, &runtime, url, file_name, kind, checksum_url)
+        .await
+}
+
+#[tauri::command]
+pub fn cancel_update_download(
+    updater: State<'_, std::sync::Arc<crate::updater::UpdateManager>>,
+) -> CmdResult<()> {
+    updater.cancel();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    runtime: State<'_, std::sync::Arc<RuntimeManager>>,
+    updater: State<'_, std::sync::Arc<crate::updater::UpdateManager>>,
+    file_path: String,
+    kind: crate::updater::AssetKind,
+) -> CmdResult<()> {
+    updater.install(&app, &runtime, file_path, kind).await
+}
+
+#[tauri::command]
+pub fn open_release_url(app: AppHandle, url: String) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    crate::updater::validate_release_url(&url)?;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| AppError::Bad(format!("打开网页失败: {e}")))
+}

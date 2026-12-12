@@ -37,6 +37,38 @@ export type TestResult =
   | { result: "timeout" };
 export interface TestReport { l1: EndpointResult[]; l2: TestResult | null }
 
+export type AssetKind = "windows-installer" | "windows-portable" | "macos-dmg" | "macos-portable";
+export interface MatchedAsset {
+  name: string;
+  downloadUrl: string;
+  size: number | null;
+  kind: AssetKind;
+}
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  notes: string;
+  publishedAt: string | null;
+  asset: MatchedAsset | null;
+  checksumUrl: string | null;
+  viaProxy: boolean;
+}
+export interface DownloadProgress {
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  stage: "downloading" | "verifying";
+}
+export interface DownloadResult {
+  filePath: string;
+  fileName: string;
+  sha256: string;
+  verified: boolean;
+  kind: AssetKind;
+}
+
 /** @ts-ignore 运行时才存在 */
 const hasTauri = typeof window !== "undefined" && !!(window as any).__TAURI_INTERNALS__;
 
@@ -79,6 +111,15 @@ export const api = {
   pickNaiveBinary: () => invoke<string | null>("pick_naive_binary"),
   /** 生效数据目录(便携模式下为 <程序目录>/data) */
   getDataDir: () => invoke<{ path: string; portable: boolean }>("get_app_dir"),
+
+  appVersion: () => invoke<string>("app_version"),
+  checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  downloadUpdate: (url: string, fileName: string, kind: AssetKind, checksumUrl: string | null) =>
+    invoke<DownloadResult>("download_update", { url, fileName, kind, checksumUrl }),
+  cancelUpdateDownload: () => invoke<void>("cancel_update_download"),
+  installUpdate: (filePath: string, kind: AssetKind) =>
+    invoke<void>("install_update", { filePath, kind }),
+  openReleaseUrl: (url: string) => invoke<void>("open_release_url", { url }),
 };
 
 /** 订阅 Rust → UI 事件;返回取消函数 */

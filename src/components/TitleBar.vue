@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useSettingsStore } from "../stores/settings";
+import { useUpdaterStore } from "../stores/updater";
 import AppLogo from "./AppLogo.vue";
 
 defineEmits<{ settings: [] }>();
 const settingsStore = useSettingsStore();
+const updaterStore = useUpdaterStore();
 
 const themeTitle = computed(() => {
   const t = settingsStore.settings.theme;
@@ -40,6 +42,14 @@ async function closeApp() {
       未检测到内核
     </button>
     <span class="spacer" data-tauri-drag-region></span>
+    <button
+      v-if="updaterStore.info?.hasUpdate"
+      class="badge upd"
+      title="发现新版本，点击查看更新详情"
+      @click="updaterStore.openDialog()"
+    >
+      ↑ v{{ updaterStore.info.latestVersion }}
+    </button>
     <button class="icon-btn" :title="themeTitle" @click="settingsStore.cycleTheme()">
       <svg v-if="settingsStore.settings.theme === 'dark'" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
@@ -83,6 +93,8 @@ async function closeApp() {
   padding: 2px 9px; border-radius: 10px; cursor: pointer; transition: border-color .15s, color .15s; }
 .badge.warn { color: var(--yellow); background: var(--yellow-bg); border: 1px solid var(--yellow-border); }
 .badge.warn:hover { filter: brightness(1.1); }
+.badge.upd { color: var(--green); background: rgba(24,160,88,.12); border: 1px solid rgba(24,160,88,.35); font-weight: 600; }
+.badge.upd:hover { filter: brightness(1.15); }
 .spacer { flex: 1; }
 .icon-btn { width: 30px; height: 30px; border-radius: 6px; border: none; background: transparent;
   color: var(--text-dim); cursor: pointer; margin-right: 2px;

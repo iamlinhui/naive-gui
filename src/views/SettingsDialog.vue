@@ -6,11 +6,13 @@ import {
 } from "naive-ui";
 import { useSettingsStore } from "../stores/settings";
 import { useProfilesStore } from "../stores/profiles";
+import { useUpdaterStore } from "../stores/updater";
 import { api, type AppSettings } from "../lib/ipc";
 
 const emit = defineEmits<{ close: [] }>();
 const settingsStore = useSettingsStore();
 const profilesStore = useProfilesStore();
+const updaterStore = useUpdaterStore();
 const message = useMessage();
 
 const draft = reactive<AppSettings>({ ...settingsStore.settings });
@@ -18,6 +20,7 @@ const draft = reactive<AppSettings>({ ...settingsStore.settings });
 const browsePath = ref(draft.naiveBinaryPath ?? "");
 const detecting = ref(false);
 const saving = ref(false);
+const checkedThisOpen = ref(false);
 const detectResult = ref<{ ok: boolean; version?: string; error?: string } | null>(null);
 // 仅当未检测到内核时默认展开高级设置;平时折叠保持界面简洁
 const showAdvanced = ref(!settingsStore.naiveBinarySource);
@@ -68,6 +71,20 @@ async function openDataDir() {
   } catch (e) {
     message.error(String(e));
   }
+}
+
+async function checkUpdateNow() {
+  const res = await updaterStore.check(false);
+  checkedThisOpen.value = true;
+  if (res?.hasUpdate) {
+    updaterStore.openDialog();
+    emit("close");
+  }
+}
+
+function openUpdateModal() {
+  updaterStore.openDialog();
+  emit("close");
 }
 
 const binLine = computed(() => {
@@ -139,6 +156,29 @@ async function save() {
           <n-select v-model:value="autoConnectValue" :options="autoConnectOptions" size="small" />
         </n-form-item>
 
+        <n-form-item label="软件版本">
+          <n-space align="center" :size="10">
+            <span class="ver-txt">v{{ updaterStore.currentVersion }}</span>
+            <n-button size="small" :loading="updaterStore.checking" @click="checkUpdateNow">检查更新</n-button>
+            <n-button
+              v-if="updaterStore.info?.hasUpdate"
+              size="tiny"
+              type="primary"
+              secondary
+              @click="openUpdateModal"
+            >
+              发现新版本 v{{ updaterStore.info.latestVersion }}
+            </n-button>
+            <span
+              v-else-if="checkedThisOpen && updaterStore.info && !updaterStore.info.hasUpdate"
+              class="ver-ok"
+            >
+              ✓ 已是最新版本
+            </span>
+            <span v-else-if="updaterStore.error" class="ver-err">{{ updaterStore.error }}</span>
+          </n-space>
+        </n-form-item>
+
         <div class="adv-toggle" @click="showAdvanced = !showAdvanced">
           <span class="chev">{{ showAdvanced ? '▾' : '▸' }}</span>
           <span>高级设置（内核路径 / 忽略地址 / 数据目录）</span>
@@ -203,4 +243,7 @@ async function save() {
 .alert-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .alert-lines { min-width: 0; font-size: 12px; }
 .data-line { color: var(--text-dim); margin-top: 2px; word-break: break-all; }
+.ver-txt { font-size: 13px; color: var(--text); font-weight: 500; }
+.ver-ok { font-size: 12px; color: var(--green); }
+.ver-err { font-size: 12px; color: var(--red); }
 </style>

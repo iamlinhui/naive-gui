@@ -156,6 +156,7 @@ impl Default for Inner {
             restarts: 0,
             stopping: false,
             stop_tx: None,
+            active_listen: Vec::new(),
         }
     }
 }
@@ -168,6 +169,7 @@ pub struct Inner {
     pub restarts: u32,
     pub stopping: bool,
     pub stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    pub active_listen: Vec<ListenEndpoint>,
 }
 
 fn now_ts() -> u64 {
@@ -299,6 +301,15 @@ impl Manager {
         self.inner.lock().await.state.clone()
     }
 
+    pub async fn active_listen(&self) -> Vec<ListenEndpoint> {
+        let g = self.inner.lock().await;
+        if matches!(g.state, RuntimeState::Running { .. }) {
+            g.active_listen.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub async fn start(&self, ctx: StartCtx) -> CmdResult<()> {
         {
             let mut inner = self.inner.lock().await;
@@ -325,6 +336,7 @@ impl Manager {
             inner.stopping = false;
             inner.started_at = None;
             inner.stop_tx = None;
+            inner.active_listen.clear();
             inner.state = RuntimeState::Idle;
             return Err(e);
         }
@@ -440,6 +452,7 @@ async fn spawn_runtime(
         g.ready = false;
         g.started_at = Some(Instant::now());
         g.stopping = false;
+        g.active_listen = ctx.listen.clone();
         g.state = starting_state.clone();
     }
     emit_state(&app, &starting_state);
@@ -625,6 +638,7 @@ async fn finalize(
         g.state = st.clone();
         g.stop_tx = None;
         g.started_at = None;
+        g.active_listen.clear();
         (up, st)
     };
     emit_state(app, &stopped_state);
