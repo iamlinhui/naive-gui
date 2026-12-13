@@ -219,17 +219,30 @@ export const useRuntimeStore = defineStore("runtime", () => {
   }
 
   /**
-   * 运行中切换到新 Profile:停旧(含还原系统代理)→ 选中新 → 启新。
-   * UI 层唯一入口;Sidebar 点击即调,无需先手动停止。
+   * 运行中切换到新 Profile:先校验目标配置,确认无误后再停旧(含还原系统代理)→ 启新。
+   * 目标配置非法时不断开当前运行中的连接。
    */
   async function switchTo(
     next: Profile,
     opts: { sysProxyBypass: string; autoSysProxy: boolean; onSysProxy?: (on: boolean) => void | Promise<void> },
   ) {
+    const issues = validateProfile(next);
+    if (hasErrors(issues)) {
+      return { ok: false as const, issues };
+    }
     if (phase.value === "running" || phase.value === "starting") {
       await disconnect(true);
     }
     return connect(next, opts);
+  }
+
+  /** 判断指定配置是否处于活跃运行/过渡态(用于单配置粒度锁定编辑) */
+  function isProfileActive(id: string | null | undefined): boolean {
+    if (!id) return false;
+    return (
+      (phase.value === "starting" || phase.value === "running" || phase.value === "stopping") &&
+      activeProfileId.value === id
+    );
   }
 
   async function runTest(listenEps: ListenEndpoint[]) {
@@ -258,7 +271,7 @@ export const useRuntimeStore = defineStore("runtime", () => {
 
   return {
     phase, activeProfileId, lastFailedProfileId, stopReason, logs, autoScroll, lastReport, testing, switching,
-    isRunning, isBusy, canEdit,
+    isRunning, isBusy, canEdit, isProfileActive,
     init, connect, disconnect, switchTo, runTest, clearLogs,
   };
 });

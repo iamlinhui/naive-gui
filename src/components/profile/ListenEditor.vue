@@ -116,7 +116,7 @@ const listenErrors = computed(() =>
 
     <div class="custom-tip" v-if="hasCustomListen">
       <span>当前包含自定义监听端点</span>
-      <n-button size="tiny" text type="info" @click="emit('gotoAdv')">去「高级」管理 →</n-button>
+      <n-button size="tiny" text type="info" @click="emit('gotoAdv')">展开下方「高级选项」管理 ↓</n-button>
     </div>
 
     <div class="note">ⓘ 开启系统代理后，浏览器等软件会自动使用这里的端口上网。</div>

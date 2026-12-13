@@ -45,6 +45,13 @@ const statusColor = computed(() =>
 
 const sysProxyOn = computed(() => !!settingsStore.sysproxy?.enable);
 
+const viewingOtherWhileRunning = computed(
+  () =>
+    runtimeStore.phase === "running" &&
+    !!profilesStore.current &&
+    profilesStore.current.id !== runtimeStore.activeProfileId,
+);
+
 /** 测试未通过时的简短原因(状态栏第二行) */
 const testFailText = computed(() => {
   const l2 = runtimeStore.lastReport?.l2;
@@ -109,6 +116,30 @@ async function mainAction() {
   }
 }
 
+async function switchToCurrent() {
+  const p = profilesStore.current;
+  if (!p || runtimeStore.isBusy) return;
+  if (hasErrors(validateProfile(p))) {
+    message.error("当前选中的配置有误，请先修正后再切换");
+    return;
+  }
+  if (profilesStore.isUnsaved(p.id)) {
+    await profilesStore.save({ ...p });
+  }
+  const r = await runtimeStore.switchTo(p, {
+    sysProxyBypass: settingsStore.settings.sysProxyBypass,
+    autoSysProxy: settingsStore.settings.setSystemProxyOnConnect,
+    onSysProxy: () => settingsStore.refreshSysproxy(),
+  });
+  if (r.ok) {
+    message.success(`已切换至「${p.name}」`);
+    await runtimeStore.runTest(p.listen);
+    await settingsStore.refreshSysproxy();
+  } else {
+    message.error(r.issues.some((i) => i.severity === "error") ? "配置有误，未切换" : "切换连接失败，详见日志与测速");
+  }
+}
+
 async function retestActive() {
   const p = activeProfile.value;
   if (!p || !runtimeStore.isRunning || runtimeStore.testing) return;
@@ -152,7 +183,16 @@ async function toggleSysProxy() {
       <n-switch :value="sysProxyOn" size="small" :disabled="!runtimeStore.isRunning" @update:value="toggleSysProxy" />
     </div>
     <n-button
-      v-if="runtimeStore.phase === 'running'"
+      v-if="viewingOtherWhileRunning"
+      size="small"
+      type="primary"
+      :disabled="runtimeStore.switching"
+      @click="switchToCurrent"
+    >
+      <span class="switch-lbl">⇄ 切换至「{{ profilesStore.current?.name }}」</span>
+    </n-button>
+    <n-button
+      v-else-if="runtimeStore.phase === 'running'"
       size="small"
       secondary
       :loading="runtimeStore.testing"
@@ -190,4 +230,5 @@ async function toggleSysProxy() {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
 .sysproxy-toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim);
   flex-shrink: 0; }
+.switch-lbl { display: inline-block; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 </style>

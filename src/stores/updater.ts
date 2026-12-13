@@ -18,7 +18,7 @@ function errMsg(e: unknown): string {
 }
 
 export const useUpdaterStore = defineStore("updater", () => {
-  const currentVersion = ref("0.2.0");
+  const currentVersion = ref("0.2.1");
   const checking = ref(false);
   const info = ref<UpdateInfo | null>(null);
   const error = ref("");

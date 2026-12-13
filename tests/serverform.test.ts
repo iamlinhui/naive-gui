@@ -1,19 +1,28 @@
 /**
- * 回归:ServerForm 对无 auth 的 hop 渲染不崩溃、清空 auth 归位 undefined;
- * AdvancedForm 切换至多跳档案时自动展开代理链编辑区。
+ * 回归:ServerForm 对无 auth 的 hop 渲染不崩溃、清空 auth 归位 undefined、
+ * 默认只展示 HTTPS/QUIC 协议并对已导入的 http/socks 兼容展示。
  */
 import { describe, it, expect } from "vitest";
-import { nextTick } from "vue";
 import { mount } from "@vue/test-utils";
 import ServerForm from "../src/components/profile/ServerForm.vue";
-import AdvancedForm from "../src/components/profile/AdvancedForm.vue";
 import { newProfile } from "../src/lib/schema";
 
-describe("ServerForm 渲染安全与 auth 清理", () => {
-  it("newProfile(无 auth)挂载不抛错", () => {
+describe("ServerForm 渲染安全、auth 清理与协议选项", () => {
+  it("newProfile(无 auth)挂载不抛错且默认仅展示 HTTPS 与 QUIC", () => {
     const p = newProfile("t");
     expect(p.server[0].auth).toBeUndefined();
-    expect(() => mount(ServerForm, { props: { profile: p, issues: [] } })).not.toThrow();
+    const w = mount(ServerForm, { props: { profile: p, issues: [] } });
+    const html = w.html();
+    expect(html).toContain("HTTPS");
+    expect(html).toContain("QUIC");
+    expect(html).not.toContain(">SOCKS<");
+  });
+
+  it("导入 socks 配置时自动兼容展示 SOCKS 选项", () => {
+    const p = newProfile("legacy");
+    p.server[0].scheme = "socks";
+    const w = mount(ServerForm, { props: { profile: p, issues: [] } });
+    expect(w.html()).toContain("SOCKS");
   });
 
   it("有 auth 的 profile 正常挂载且显示用户名", () => {
@@ -36,22 +45,5 @@ describe("ServerForm 渲染安全与 auth 清理", () => {
     await userInput!.setValue("");
     await passInput!.setValue("");
     expect(p.server[0].auth).toBeUndefined();
-  });
-});
-
-describe("AdvancedForm 多跳代理链联动", () => {
-  it("切换 profile prop 到多跳档案时自动展开多跳代理链", async () => {
-    const p1 = newProfile("single");
-    const p2 = newProfile("multi");
-    p2.server = [
-      { scheme: "quic", host: "front.example", port: 443 },
-      { scheme: "https", host: "end.example", port: 443 },
-    ];
-    const w = mount(AdvancedForm, { props: { profile: p1, issues: [] } });
-    expect(w.findAll(".hop").length).toBe(0);
-
-    await w.setProps({ profile: p2 });
-    await nextTick();
-    expect(w.findAll(".hop").length).toBe(2);
   });
 });

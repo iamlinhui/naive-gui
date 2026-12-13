@@ -2,12 +2,14 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { NButton, useMessage } from "naive-ui";
 import { useRuntimeStore } from "../../stores/runtime";
+import { useProfilesStore } from "../../stores/profiles";
 import { api } from "../../lib/ipc";
 import type { Profile } from "../../lib/schema";
 import type { ValidationIssue } from "../../lib/validate";
 
 const props = defineProps<{ profile: Profile; issues: ValidationIssue[] }>();
 const runtimeStore = useRuntimeStore();
+const profilesStore = useProfilesStore();
 const message = useMessage();
 
 const logEl = ref<HTMLElement | null>(null);
@@ -35,6 +37,18 @@ function lineCls(line: string) {
 const isCurrentRunning = computed(
   () => runtimeStore.isRunning && runtimeStore.activeProfileId === props.profile.id,
 );
+
+const activeProfileName = computed(() => {
+  const aid = runtimeStore.activeProfileId;
+  if (!aid) return "";
+  return profilesStore.profiles.find((p) => p.id === aid)?.name ?? "";
+});
+
+const otherRunningLogTag = computed(() => {
+  if (!runtimeStore.isRunning || !runtimeStore.activeProfileId) return "";
+  if (runtimeStore.activeProfileId === props.profile.id) return "";
+  return activeProfileName.value ? `（当前运行：${activeProfileName.value}）` : "";
+});
 
 const testSummary = computed(() => {
   if (runtimeStore.testing) return { ok: null, text: "正在检测本地端口与服务器连通性…" };
@@ -101,7 +115,7 @@ async function openLogDir() {
   </div>
 
   <div class="logbar">
-    <span class="ttl">运行日志</span>
+    <span class="ttl">运行日志<span v-if="otherRunningLogTag" class="log-tag">{{ otherRunningLogTag }}</span></span>
     <n-button size="tiny" secondary @click="openLogDir">打开日志目录</n-button>
     <n-button size="tiny" secondary @click="runtimeStore.autoScroll = !runtimeStore.autoScroll">
       {{ runtimeStore.autoScroll ? "⏸ 暂停滚动" : "▶ 恢复滚动" }}
@@ -119,6 +133,7 @@ async function openLogDir() {
 <style scoped>
 .logbar { display: flex; gap: 6px; margin-bottom: 8px; align-items: center; }
 .logbar .ttl { font-weight: 600; margin-right: auto; font-size: 13px; }
+.log-tag { font-weight: 400; font-size: 11.5px; color: var(--text-dim); margin-left: 6px; }
 .log { background: var(--log-bg, #0c0c10); border: 1px solid var(--border); border-radius: var(--radius);
   height: 300px; overflow-y: auto; padding: 10px 12px;
   font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.75; user-select: text; }

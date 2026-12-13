@@ -15,27 +15,24 @@ const runtimeStore = useRuntimeStore();
 const message = useMessage();
 
 const tab = ref<string>("basic");
+const advRef = ref<InstanceType<typeof AdvancedForm> | null>(null);
 const profile = computed(() => profilesStore.current!);
 
 const issues = computed(() => (profile.value ? validateProfile(profile.value) : []));
-const readOnly = computed(() => !runtimeStore.canEdit);
+const readOnly = computed(() => runtimeStore.isProfileActive(profile.value?.id));
 
 const basicIssues = computed(() =>
-  issues.value.filter((i) => i.kind === "hop" || i.kind === "listen" || i.kind === "profile"),
-);
-const advIssues = computed(() =>
-  issues.value.filter((i) => i.kind === "advanced" || i.kind === "chain"),
+  issues.value.filter((i) => i.kind !== "debug"),
 );
 const diagIssues = computed(() =>
   issues.value.filter((i) => i.kind === "debug"),
 );
 
 const tabErrs = computed<Record<string, number>>(() => {
-  const map: Record<string, number> = { basic: 0, adv: 0, diag: 0 };
+  const map: Record<string, number> = { basic: 0, diag: 0 };
   for (const i of issues.value) {
     if (i.severity !== "error") continue;
-    const key = i.kind === "advanced" || i.kind === "chain" ? "adv"
-      : i.kind === "debug" ? "diag" : "basic";
+    const key = i.kind === "debug" ? "diag" : "basic";
     map[key] = (map[key] ?? 0) + 1;
   }
   return map;
@@ -81,11 +78,11 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
       <n-tab-pane name="basic">
         <template #tab>基本配置<span v-if="tabErrs.basic" class="verr">({{ tabErrs.basic }})</span></template>
         <div :class="{ ro: readOnly }">
-          <div class="note-readonly" v-if="readOnly">🔒 运行中 — 配置已锁定，断开后可修改</div>
+          <div class="note-readonly" v-if="readOnly">🔒 当前配置运行中 — 断开或切换其他节点后可修改</div>
           <div class="warnbar y" v-if="profile.routingMode === 'multi'">
             <i>ℹ</i>
             <span>
-              当前为导入的多代理链配置（共 {{ profile.chains?.length ?? 0 }} 条链），可在「高级」页查看完整配置。
+              当前为导入的多代理链配置（共 {{ profile.chains?.length ?? 0 }} 条链），可在下方「高级选项」查看完整配置。
             </span>
           </div>
           <div v-if="isNewcomer" class="guide-card">
@@ -94,8 +91,9 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
               只需填写服务器<b>地址</b>和<b>账号密码</b>，然后点击右下角 <b>▶ 连接</b> 即可上网；只有分享链接？点左下角 <b>⤓ 导入</b> 一键填入。
             </span>
           </div>
-          <ServerForm :profile="profile" :issues="issues" @change="profilesStore.markDirty()" @goto-adv="tab = 'adv'" />
-          <ListenEditor :profile="profile" :issues="issues" @change="profilesStore.markDirty()" @goto-adv="tab = 'adv'" />
+          <ServerForm :profile="profile" :issues="issues" @change="profilesStore.markDirty()" />
+          <ListenEditor :profile="profile" :issues="issues" @change="profilesStore.markDirty()" @goto-adv="advRef?.openCustomListen()" />
+          <AdvancedForm ref="advRef" :profile="profile" :issues="issues" @change="profilesStore.markDirty()" />
           <IssueList :issues="basicIssues" />
         </div>
       </n-tab-pane>
@@ -104,15 +102,6 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
         <template #tab>日志与测速<span v-if="tabErrs.diag" class="verr">({{ tabErrs.diag }})</span></template>
         <DebugForm :profile="profile" :issues="issues" @change="profilesStore.markDirty()" />
         <IssueList :issues="diagIssues" />
-      </n-tab-pane>
-
-      <n-tab-pane name="adv">
-        <template #tab>高级<span v-if="tabErrs.adv" class="verr">({{ tabErrs.adv }})</span></template>
-        <div :class="{ ro: readOnly }">
-          <div class="note-readonly" v-if="readOnly">🔒 运行中 — 配置已锁定，断开后可修改</div>
-          <AdvancedForm :profile="profile" :issues="issues" @change="profilesStore.markDirty()" />
-          <IssueList :issues="advIssues" />
-        </div>
       </n-tab-pane>
     </n-tabs>
   </section>

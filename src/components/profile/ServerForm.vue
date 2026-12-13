@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { NInput, NInputNumber, NRadioGroup, NRadioButton, NButton } from "naive-ui";
+import { NInput, NInputNumber, NRadioGroup, NRadioButton } from "naive-ui";
 import type { Profile } from "../../lib/schema";
 import type { ValidationIssue } from "../../lib/validate";
 
 const props = defineProps<{ profile: Profile; issues: ValidationIssue[] }>();
-const emit = defineEmits<{ change: []; gotoAdv: [] }>();
+const emit = defineEmits<{ change: [] }>();
 
 const hop = computed(() => props.profile.server[0]);
 
@@ -28,12 +28,18 @@ const authPass = computed({
   set: (v: string) => updateAuth({ pass: v }),
 });
 
-const SCHEMES = [
-  { label: "HTTPS (推荐)", value: "https" },
-  { label: "QUIC", value: "quic" },
-  { label: "HTTP", value: "http" },
-  { label: "SOCKS", value: "socks" },
-] as const;
+// 默认仅展示常用的 HTTPS 与 QUIC;若导入的旧配置使用了 http/socks 则动态补出以防空选中
+const schemeOptions = computed(() => {
+  const base = [
+    { label: "HTTPS (推荐)", value: "https" },
+    { label: "QUIC", value: "quic" },
+  ];
+  const cur = hop.value.scheme;
+  if (cur === "http" || cur === "socks") {
+    base.push({ label: cur.toUpperCase(), value: cur });
+  }
+  return base;
+});
 
 function setScheme(s: string) {
   hop.value.scheme = s as typeof hop.value.scheme;
@@ -50,7 +56,7 @@ const hopIssue = (i: number) =>
     <div class="field-row">
       <label>协议</label>
       <n-radio-group :value="hop.scheme" size="small" @update:value="setScheme">
-        <n-radio-button v-for="s in SCHEMES" :key="s.value" :value="s.value" :label="s.label" />
+        <n-radio-button v-for="s in schemeOptions" :key="s.value" :value="s.value" :label="s.label" />
       </n-radio-group>
       <span class="hint" v-if="hop.scheme === 'quic'">HTTP/3 模式 · 推荐先测速验证</span>
     </div>
@@ -73,13 +79,12 @@ const hopIssue = (i: number) =>
       {{ hopIssue(0)?.message }}
     </div>
     <div class="chain-tip" v-if="profile.server.length > 1">
-      <span>当前为多跳中转配置（共 {{ profile.server.length }} 跳）</span>
-      <n-button size="tiny" text type="info" @click="emit('gotoAdv')">去「高级」编辑 →</n-button>
+      ⓘ 当前为导入的多跳代理配置（共 {{ profile.server.length }} 跳），可在下方「高级选项 → 专家参数与原始配置预览」查看完整代理链。
     </div>
   </div>
 </template>
 
 <style scoped>
 .chain-tip { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);
-  display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
+  font-size: 12px; color: var(--text-dim); }
 </style>

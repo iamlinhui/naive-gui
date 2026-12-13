@@ -55,33 +55,40 @@ const latCls = computed(() => {
   return v < 200 ? "good" : v < 400 ? "mid" : "bad";
 });
 
-/** 点击其他 Profile:运行中 = 一键切换(停旧启新),空闲 = 仅选中 */
-async function switchTo(id: string) {
-  if (runtimeStore.isBusy) return;
-  if (id === profilesStore.currentId) return;
-  const wasActive = runtimeStore.phase === "running" || runtimeStore.phase === "starting";
+/** 单击条目:仅切换右侧查看/编辑对象,不中断当前运行的节点 */
+function selectProfile(id: string) {
   profilesStore.select(id);
-  if (wasActive) {
-    const next = profilesStore.current;
-    if (next) {
-      if (!hasErrors(validateProfile(next)) && profilesStore.isUnsaved(next.id)) {
-        await profilesStore.save({ ...next });
-      }
-      const r = await runtimeStore.switchTo(next, {
-        sysProxyBypass: settingsStore.settings.sysProxyBypass,
-        autoSysProxy: settingsStore.settings.setSystemProxyOnConnect,
-        onSysProxy: () => settingsStore.refreshSysproxy(),
-      });
-      if (r.ok) {
-        await runtimeStore.runTest(next.listen);
-        await settingsStore.refreshSysproxy();
-      } else {
-        const msg = r.issues.some((i) => i.severity === "error")
-          ? "目标配置校验失败，已断开原连接"
-          : (runtimeStore.stopReason || "切换连接失败，详见诊断日志");
-        message.error(msg);
-      }
-    }
+}
+
+/** 双击或右键显式触发:连接或无缝切换到指定配置 */
+async function activateProfile(id: string) {
+  if (runtimeStore.isBusy) return;
+  if (runtimeStore.activeProfileId === id && runtimeStore.isRunning) return;
+  profilesStore.select(id);
+  const target = profilesStore.profiles.find((p) => p.id === id);
+  if (!target) return;
+
+  if (hasErrors(validateProfile(target))) {
+    message.error("该配置有误，请先修正后再连接");
+    return;
+  }
+  if (profilesStore.isUnsaved(target.id)) {
+    await profilesStore.save({ ...target });
+  }
+  const r = await runtimeStore.switchTo(target, {
+    sysProxyBypass: settingsStore.settings.sysProxyBypass,
+    autoSysProxy: settingsStore.settings.setSystemProxyOnConnect,
+    onSysProxy: () => settingsStore.refreshSysproxy(),
+  });
+  if (r.ok) {
+    message.success(`已连接「${target.name}」`);
+    await runtimeStore.runTest(target.listen);
+    await settingsStore.refreshSysproxy();
+  } else {
+    const msg = r.issues.some((i) => i.severity === "error")
+      ? "目标配置校验失败"
+      : (runtimeStore.stopReason || "连接失败，详见日志与测速");
+    message.error(msg);
   }
 }
 
@@ -137,6 +144,9 @@ const ctxTargetRunning = computed(
 );
 
 const ctxOptions = computed<DropdownOption[]>(() => [
+  ...(!ctxTargetRunning.value
+    ? [{ label: runtimeStore.isRunning ? "切换到此配置" : "连接此配置", key: "connect", disabled: runtimeStore.isBusy }]
+    : []),
   { label: "测试连通性", key: "test", disabled: !ctxTargetRunning.value || runtimeStore.testing },
   { type: "divider", key: "d0" },
   { label: "重命名", key: "rename" },
@@ -155,7 +165,8 @@ function onCtxSelect(key: string | number) {
   ctxShow.value = false;
   const id = ctxTargetId.value;
   if (!id) return;
-  if (key === "test") void testConnectivity(id);
+  if (key === "connect") void activateProfile(id);
+  else if (key === "test") void testConnectivity(id);
   else if (key === "rename") openRename(id);
   else if (key === "duplicate") doDuplicate(id);
   else if (key === "delete") confirmDelId.value = id;
@@ -233,7 +244,7 @@ function doRename() {
 
 <template>
   <aside class="sidebar">
-    <div class="sidebar-head">配置档案 <span class="drag-tip">拖动排序 · 右键更多</span></div>
+    <div class="sidebar-head">配置档案 <span class="drag-tip">双击连接 · 右键更多</span></div>
     <div class="profile-list">
       <div
         v-for="(p, i) in profilesStore.profiles"
@@ -254,7 +265,8 @@ function doRename() {
           draggable="true"
           @dragstart="dragId = p.id"
           @dragend="onDragEnd"
-          @click="switchTo(p.id)"
+          @click="selectProfile(p.id)"
+          @dblclick="activateProfile(p.id)"
         >
           <div class="dot" :class="profileDotClass(p.id)"></div>
           <div class="meta">
