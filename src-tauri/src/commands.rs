@@ -226,6 +226,12 @@ pub async fn sysproxy_disable(app: AppHandle) -> CmdResult<()> {
     crate::sysproxy::disable(&app).await
 }
 
+/// 修复 UWP 应用(Store 等)联网:CheckNetIsolation 回环豁免(触发 UAC,一次永久生效)
+#[tauri::command]
+pub async fn fix_uwp_loopback() -> CmdResult<Value> {
+    crate::uwp::fix().await
+}
+
 /* ── settings / misc ── */
 
 #[tauri::command]

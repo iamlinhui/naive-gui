@@ -484,6 +484,12 @@ App.vue
 
 `sysproxy_enable` 前把当前 `ProxyEnable/ProxyServer/AutoConfigURL` 存入 `settings.json` 旁的 `sysproxy.snapshot.json`;`disable` / App 退出 / 下次启动自愈(§7.4)时恢复;快照文件带进程存活标记防止误还原。
 
+### 10.5 UWP(Store)回环修复(Windows)
+
+UWP 应用运行在 AppContainer 中,系统默认禁止其连接回环地址:系统代理指向 `127.0.0.1` 时 Store 连本机代理都无法建连(SYN 被 WFP 丢弃,内核日志完全无请求),表现为"开系统代理后 Store 打不开"。实测(Win11 26300)`<-loopback>` bypass 令牌**不能**解除该限制,不作方案采用。
+
+可靠方案 = 微软官方 `CheckNetIsolation LoopbackExempt -a -n=<包族名>`(需管理员,豁免永久生效)。设置 → 高级设置 → 「修复 UWP 应用联网」:后端(`uwp.rs`)写出自带 PS1,经 `Start-Process -Verb RunAs` 触发 UAC 提权执行,循环 `Get-AppxPackage` 豁免全部包,OK/FAIL 计数写临时日志由后端读回展示;UAC 取消时给出友好错误。坑位:`-n=` 参数必须作为单个整体字符串传给 CheckNetIsolation(PS 5.1 裸展开会报"参数无效")。新安装的 UWP 应用不在豁免内,需重跑。
+
 ---
 
 ## 11. 安全与隐私设计
@@ -582,6 +588,7 @@ naive-gui/
 | 杀软误报(无名签名 + 拉起子进程) | M4 代码签名;文档说明 |
 | WebView2 依赖(Win10 以下) | 安装器捆绑引导 |
 | 系统代理对部分应用不生效 | 帮助页说明 + bypass 可编辑 |
+| 开系统代理后 Store/UWP 应用打不开 | 设置 → 高级设置 → 「修复 UWP 应用联网」(一次 UAC 授权,永久生效,§10.5) |
 | 多 Profile 并发(v2) | 进程管理器已按 Map 设计,UI 收窄即可放开 |
 
 ---

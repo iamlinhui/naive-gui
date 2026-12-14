@@ -25,6 +25,23 @@ const detectResult = ref<{ ok: boolean; version?: string; error?: string } | nul
 // 仅当未检测到内核时默认展开高级设置;平时折叠保持界面简洁
 const showAdvanced = ref(!settingsStore.naiveBinarySource);
 
+// UWP 回环豁免修复仅 Windows 需要(设置入口按平台显隐)
+const isWindows = /windows/i.test(navigator.userAgent);
+const uwpFixing = ref(false);
+
+async function fixUwp() {
+  uwpFixing.value = true;
+  try {
+    const r = await api.fixUwpLoopback();
+    message.success(`已豁免 ${r.packages} 个 UWP 应用的回环限制,Store 等应用现在可走本机代理`);
+  } catch (e) {
+    const err = e as { message?: string } | string;
+    message.error(typeof err === "string" ? err : (err?.message ?? "UWP 修复失败"));
+  } finally {
+    uwpFixing.value = false;
+  }
+}
+
 const themeOptions = [
   { label: "跟随系统", value: "auto" },
   { label: "暗色", value: "dark" },
@@ -181,7 +198,7 @@ async function save() {
 
         <div class="adv-toggle" @click="showAdvanced = !showAdvanced">
           <span class="chev">{{ showAdvanced ? '▾' : '▸' }}</span>
-          <span>高级设置（内核路径 / 忽略地址 / 数据目录）</span>
+          <span>高级设置（内核路径 / 忽略地址 / {{ isWindows ? 'UWP 修复 / ' : '' }}数据目录）</span>
         </div>
 
         <div v-if="showAdvanced" class="adv-box">
@@ -214,10 +231,17 @@ async function save() {
             </n-alert>
           </n-form-item>
 
-          <n-form-item label="系统代理忽略地址" style="margin-bottom: 0">
+          <n-form-item label="系统代理忽略地址" :style="isWindows ? '' : 'margin-bottom: 0'">
             <n-input v-model:value="draft.sysProxyBypass" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }"
               placeholder="localhost;127.*;10.*;172.16.*-172.31.*;192.168.*;<local>"
               style="font-family: Consolas, monospace" />
+          </n-form-item>
+
+          <n-form-item v-if="isWindows" label="UWP 应用联网" style="margin-bottom: 0">
+            <n-space align="center" :size="10">
+              <n-button size="small" :loading="uwpFixing" @click="fixUwp">修复 Store 等应用</n-button>
+              <span class="hint" style="margin-left: 0">开启系统代理后 Store/邮件等打不开时点一次,UAC 授权后永久生效</span>
+            </n-space>
           </n-form-item>
         </div>
       </n-form>

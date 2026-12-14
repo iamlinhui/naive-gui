@@ -98,6 +98,8 @@ export const api = {
   sysproxyStatus: () => invoke<SysproxyStatus>("sysproxy_status"),
   sysproxyEnable: (port: number, bypass: string) => invoke<void>("sysproxy_enable", { port, bypass }),
   sysproxyDisable: () => invoke<void>("sysproxy_disable"),
+  /** 修复 UWP(Store 等)回环豁免:触发 UAC,一次永久生效;返回豁免包数 */
+  fixUwpLoopback: () => invoke<{ ok: boolean; packages: number; failed: number }>("fix_uwp_loopback"),
 
   getSettings: () => invoke<AppSettings>("get_settings"),
   setSettings: (settings: AppSettings) => invoke<void>("set_settings", { settings }),

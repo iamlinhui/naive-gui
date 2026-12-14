@@ -10,6 +10,7 @@ mod store;
 mod sysproxy;
 mod tray;
 mod updater;
+mod uwp;
 
 use tauri::Manager;
 
@@ -67,6 +68,7 @@ pub fn run() {
             commands::sysproxy_status,
             commands::sysproxy_enable,
             commands::sysproxy_disable,
+            commands::fix_uwp_loopback,
             commands::get_settings,
             commands::set_settings,
             commands::detect_naive_binary,
